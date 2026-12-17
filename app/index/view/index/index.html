@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>{$shop_name|htmlspecialchars}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="keywords" content="{$keywords|htmlspecialchars}">
+    <meta name="renderer" content="webkit">
+    <link rel="icon" href="{$favicon|htmlspecialchars}">
+    <script>
+        // 前端启动参数：当前模板名与API前缀（主题编译产物据此定位接口）
+        window.__SHOP_BOOT__ = { theme: '{$theme|htmlspecialchars}', api: '/api' };
+    </script>
+    <link rel="stylesheet" href="__WEB__/themes/{$theme|htmlspecialchars}/bundle.css">
+</head>
+<body>
+<!-- Vue 挂载点：页面DOM全部由主题编译产物（Vue应用）渲染，源码工程见 web/ -->
+<div id="app"></div>
+<script src="__WEB__/themes/{$theme|htmlspecialchars}/bundle.js"></script>
+</body>
+</html>

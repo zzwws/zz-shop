@@ -1,0 +1,3 @@
+# Vite 的 esbuild 需要安装脚本校验并准备平台对应的可执行文件。
+allowBuilds:
+  esbuild: true

@@ -1,0 +1,8 @@
+{
+    "title": "简约清爽",
+    "name": "plain",
+    "description": "扁平简约模板：列表式商品陈列、直角面板、单色系，加载快、转化直接",
+    "version": "1.0",
+    "author": "至尊云店铺",
+    "settings": [{ "key": "accent", "label": "主题强调色", "type": "color", "default": "#0ea5a4" }]
+}

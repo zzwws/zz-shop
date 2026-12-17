@@ -1,0 +1,58 @@
+/* 商品详情使用独立的编辑式版面，限定在页面内以免影响其他主题和通用表单。 */
+.page-item { padding-top: 26px; }
+.page-item .item-breadcrumb { display: flex; align-items: center; gap: 10px; margin: 0 0 18px; color: var(--ink-dis); font-size: 12px; }
+.page-item .item-breadcrumb a:hover { color: var(--accent); }
+.page-item .item-layout { grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); gap: 28px; }
+.page-item .item-cover { padding: 12px; border-radius: 14px; background: var(--glass-strong); }
+.page-item .item-cover img, .page-item .item-cover .goods-cover-empty { width: 100%; aspect-ratio: 1; max-height: none; border-radius: 13px; background: var(--accent-soft); object-fit: contain; }
+.page-item .item-main { min-width: 0; padding: 30px 32px; background: var(--glass-strong); border: 1px solid var(--glass-border); border-radius: 22px; box-shadow: var(--shadow); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); }
+.page-item .item-head { display: block; }
+.page-item .item-eyebrow { display: block; margin-bottom: 12px; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: .14em; }
+.page-item .item-eyebrow span { padding: 0 5px; color: var(--ink-dis); }
+.page-item .item-title { margin: 0 0 13px; font-size: clamp(22px, 2.4vw, 30px); line-height: 1.35; overflow-wrap: anywhere; }
+.page-item .item-badges { margin-bottom: 22px; }
+.page-item .big-price { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px; }
+.page-item .big-price b { font-size: 36px; line-height: 1.15; letter-spacing: -.03em; }
+.page-item .item-meta { gap: 0; margin: 15px 0 0; padding: 0 0 20px; border-bottom: 1px solid rgba(120, 145, 170, .2); }
+.page-item .item-meta span + span { margin-left: 16px; padding-left: 16px; border-left: 1px solid rgba(120, 145, 170, .25); }
+.page-item .wholesale-box { margin: 18px 0 0; }
+.page-item .form-box { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 14px; margin: 24px 0; }
+.page-item .form-box .field { min-width: 0; margin: 0; }
+.page-item .form-box .field:has(.sku-chips), .page-item .form-box .field:has(select) { grid-column: 1 / -1; }
+.page-item .field-label { margin-bottom: 9px; color: var(--ink); font-weight: 600; }
+.page-item .field p { margin: 8px 0 0; line-height: 1.6; }
+.page-item .input { min-height: 44px; border-radius: 10px; }
+.page-item .chip { height: auto; min-height: 40px; padding: 9px 16px; border-radius: 10px; white-space: normal; text-align: left; }
+.page-item .chip:disabled { opacity: .45; cursor: not-allowed; }
+.page-item .stepper { min-height: 44px; border-radius: 10px; }
+.page-item .stepper-btn, .page-item .stepper-input { height: 42px; }
+.page-item .stepper-btn:disabled { opacity: .4; cursor: not-allowed; }
+.page-item .pay-box { margin: 0; padding-top: 20px; border-top: 1px solid rgba(120, 145, 170, .2); }
+.page-item .pay-item { min-height: 44px; border-radius: 10px; }
+/* 保留原生单选控件的键盘焦点，选中状态仍由外层卡片显示。 */
+.page-item .pay-item input { display: block; position: absolute; width: 1px; height: 1px; opacity: 0; }
+.page-item .pay-item:focus-within { outline: 3px solid var(--accent); outline-offset: 3px; }
+.page-item .total-line { display: grid; gap: 7px; margin-top: 22px; padding: 16px 18px; border-radius: 12px; background: var(--accent-soft); line-height: 1.5; }
+.page-item .total-line > div:last-child { margin-top: 4px; color: var(--ink); font-weight: 600; }
+.page-item .total-line strong { font-size: 20px; }
+.page-item .total-line .btn { justify-self: start; }
+.page-item .item-actions { margin-top: 20px; }
+.page-item .btn-buy { width: 100%; height: 50px; border-radius: 10px; font-weight: 600; }
+.page-item .tip-panel { margin: 18px 0 0; padding: 14px 16px; border-radius: 10px; box-shadow: none; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.page-item .desc-panel { margin-top: 24px; padding: 28px 32px; }
+.page-item .desc-panel .panel-title { padding-bottom: 14px; border-bottom: 1px solid rgba(120, 145, 170, .2); font-size: 18px; }
+.page-item .desc-panel .rich img { max-width: 100%; height: auto; }
+body[data-mode='dark'] .page-item .btn-buy { background: var(--accent); }
+@media (max-width: 900px) {
+    .page-item .item-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .page-item .item-cover { position: static; margin-bottom: 0; }
+    .page-item .item-cover img, .page-item .item-cover .goods-cover-empty { max-height: 460px; }
+}
+@media (max-width: 560px) {
+    .page-item { padding-top: 18px; }
+    .page-item .item-main, .page-item .desc-panel { padding: 22px 18px; border-radius: 16px; }
+    .page-item .item-cover { border-radius: 16px; }
+    .page-item .form-box { grid-template-columns: minmax(0, 1fr); }
+    .page-item .form-box .field:has(.sku-chips), .page-item .form-box .field:has(select) { grid-column: auto; }
+    .page-item .big-price b { font-size: 32px; }
+}

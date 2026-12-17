@@ -1,0 +1,2 @@
+@layer properties, theme, __vitepress_base, base, antd, el, td, vxe, lib, components, utilities;
+@layer el{.el-checkbox-group{font-size:0;line-height:0}}

@@ -1,0 +1,24 @@
+{
+    "name": "shop-web",
+    "private": true,
+    "version": "1.0.0",
+    "type": "module",
+    "packageManager": "pnpm@11.16.0",
+    "description": "至尊云店铺前台Vue源码工程：按主题编译打包到 public/static/web/themes/{theme}/bundle.js|css",
+    "scripts": {
+        "dev": "vite",
+        "build": "node scripts/build.mjs",
+        "watch": "node scripts/build.mjs --watch",
+        "format": "prettier --write src scripts vite.base.mjs",
+        "new-theme": "node scripts/new-theme.mjs"
+    },
+    "dependencies": {
+        "vue": "^3.5.13",
+        "vue-router": "^4.5.0"
+    },
+    "devDependencies": {
+        "@vitejs/plugin-vue": "^5.2.1",
+        "prettier": "^3.4.2",
+        "vite": "^5.4.11"
+    }
+}

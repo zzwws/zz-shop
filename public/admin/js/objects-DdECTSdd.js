@@ -1,0 +1,1 @@
+import{r as e}from"./use-locale-BuFYIouV.js";import{i as t}from"./use-size-CedRZwsu.js";function n(e,n,r){return e==null?e:t(e,n,r)}var r=e=>Object.keys(e),i=e=>Object.entries(e),a=(t,r,i)=>({get value(){return e(t,r,i)},set value(e){n(t,r,e)}});export{a as n,r,i as t};

@@ -1,0 +1,34 @@
+{
+  "auth": {
+    "login": "Login",
+    "register": "Register",
+    "codeLogin": "Code Login",
+    "qrcodeLogin": "Qr Code Login",
+    "forgetPassword": "Forget Password",
+    "profile": "Profile"
+  },
+  "dashboard": {
+    "title": "Dashboard",
+    "analytics": "Dashboard",
+    "workspace": "Workspace"
+  },
+  "shop": {
+    "catalog": "Catalog Management",
+    "trade": "Trade Management",
+    "operations": "Operations Management",
+    "commodity": "Products",
+    "category": "Categories",
+    "card": "Cards",
+    "coupon": "Coupons",
+    "order": "Orders",
+    "bill": "Bills",
+    "recharge": "Recharges",
+    "withdraw": "Withdrawals",
+    "pay": "Payment Methods",
+    "user": "Members",
+    "level": "Member Levels",
+    "ticket": "Tickets",
+    "message": "Messages",
+    "config": "Shop Settings"
+  }
+}

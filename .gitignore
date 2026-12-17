@@ -1,0 +1,11 @@
+/.idea
+/.vscode
+/vendor
+*.log
+/.env
+install.lock
+update.sql
+/update_data
+/runtime
+storage
+/*.zip

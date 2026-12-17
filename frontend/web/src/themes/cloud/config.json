@@ -1,0 +1,17 @@
+{
+    "title": "云上玻璃",
+    "name": "cloud",
+    "description": "目录式商品展示，支持亮暗双模式，可自定义主题色和首页标语",
+    "version": "1.0",
+    "author": "至尊云店铺",
+    "settings": [
+        { "key": "accent", "label": "主题强调色", "type": "color", "default": "#4c7ef0" },
+        { "key": "hero_title", "label": "首页标语", "type": "text", "default": "自动发货 · 极速到账" },
+        {
+            "key": "hero_sub",
+            "label": "标语副标题",
+            "type": "text",
+            "default": "全场商品下单后秒级发货，7x24小时自助购卡"
+        }
+    ]
+}
