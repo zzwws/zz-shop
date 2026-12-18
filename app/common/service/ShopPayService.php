@@ -179,6 +179,55 @@ class ShopPayService
         return ['type' => 'url', 'url' => $apiUrl . '/submit.php?' . http_build_query($params)];
     }
 
+    /** 平台流水号字段长度上限，与 pay_trade_no / refund_no / latepay.pay_trade_no 一致。 */
+    const TRADE_NO_MAX = 64;
+
+    /**
+     * 归一化网关平台流水号：只去首尾空白，不改写内容，避免同一笔流水因空白产生两条对账记录。
+     * 不做 mb_substr 截断——截断会让不同流水落到同一键上，属于静默的数据错误。
+     * @param string $tradeNo 原始流水号
+     * @param bool $allowEmpty 是否允许为空（迟到支付登记时允许，正式入账时不允许）
+     * @return string
+     * @throws \Exception 超长时抛出，由调用方决定响应 fail 让网关重试并留日志
+     */
+    public static function normalizeTradeNo(string $tradeNo, bool $allowEmpty = false): string
+    {
+        $tradeNo = trim($tradeNo);
+        if ($tradeNo === '') {
+            if ($allowEmpty) {
+                return '';
+            }
+            throw new \Exception('缺少支付平台流水号');
+        }
+        if (mb_strlen($tradeNo) > self::TRADE_NO_MAX) {
+            throw new \Exception('支付平台流水号长度异常');
+        }
+        return $tradeNo;
+    }
+
+    /** 金额字段的数据库上限（decimal(10,2) 无符号），回调超过即视为异常报文。 */
+    const MONEY_MAX_FEN = 9999999999;
+
+    /**
+     * 解析网关回调金额：必须是纯数字的元字符串，最多两位小数、大于 0 且在字段范围内。
+     * 不能先 floatval 再比较——"1e3"、"1.005"、"0x10" 之类会被静默折算成同一金额。
+     * @param string $money 回调 money 原始值
+     * @return int 金额（分）
+     * @throws \Exception 格式或范围非法
+     */
+    public static function parseNotifyMoney(string $money): int
+    {
+        $money = trim($money);
+        if (!preg_match('/\A(?:0|[1-9]\d{0,7})(?:\.\d{1,2})?\z/', $money)) {
+            throw new \Exception('回调金额格式非法');
+        }
+        $fen = ShopService::toFen($money);
+        if ($fen <= 0 || $fen > self::MONEY_MAX_FEN) {
+            throw new \Exception('回调金额超出允许范围');
+        }
+        return $fen;
+    }
+
     /**
      * 易支付签名（社区通用标准，与彩虹易支付等网关一致）：
      * 剔除sign/sign_type与空值 -> 按键名ASCII升序拼 a=b&c=d -> 直接拼接KEY（无&分隔符）-> 取MD5
@@ -229,29 +278,35 @@ class ShopPayService
         if (($params['trade_status'] ?? '') !== 'TRADE_SUCCESS') {
             throw new \Exception('交易状态非成功');
         }
-        $tradeNo = (string)($params['out_trade_no'] ?? '');
-        $notifyMoney = (string)($params['money'] ?? '');
-        $payTradeNo = (string)($params['trade_no'] ?? '');
+        $tradeNo = trim((string)($params['out_trade_no'] ?? ''));
         if ($tradeNo === '') {
             throw new \Exception('缺少订单号');
         }
+        // 金额与平台流水都在入口统一校验，订单与充值两条分支共用同一口径：
+        // 金额必须是合法元字符串；流水号非空、只去首尾空白、不截断。
+        $notifyFen = self::parseNotifyMoney((string)($params['money'] ?? ''));
+        $payTradeNo = self::normalizeTradeNo((string)($params['trade_no'] ?? ''));
 
         // 订单与充值单共用18位数字单号段，逐类查找比对（单号位数相同不会跨类冲突，顺序无影响）
         $order = ShopOrder::field('id,pay_id,pay_amount')->where('trade_no', $tradeNo)->find();
         if ($order) {
             // 只接受该订单绑定渠道的支付流水，退款和对账沿用原渠道。
-            if (intval($order['pay_id']) !== $payId || trim($payTradeNo) === '') {
+            if (intval($order['pay_id']) !== $payId) {
                 throw new \Exception('回调渠道或支付流水与订单不符');
             }
-            if (ShopService::toFen($order['pay_amount']) !== ShopService::toFen($notifyMoney)) {
+            if (ShopService::toFen($order['pay_amount']) !== $notifyFen) {
                 throw new \Exception('回调金额与订单不符');
             }
             ShopOrderService::markPaid($order->toArray(), $payTradeNo);
             return;
         }
-        $recharge = ShopUserRecharge::where('trade_no', $tradeNo)->find();
+        $recharge = ShopUserRecharge::field('id,pay_id,pay_amount')->where('trade_no', $tradeNo)->find();
         if ($recharge) {
-            if (ShopService::toFen($recharge['pay_amount']) !== ShopService::toFen($notifyMoney)) {
+            // 充值单同样只接受建单时绑定的渠道与真实平台流水，避免跨渠道回调把余额记到错误网关。
+            if (intval($recharge['pay_id']) !== $payId) {
+                throw new \Exception('回调渠道或支付流水与充值单不符');
+            }
+            if (ShopService::toFen($recharge['pay_amount']) !== $notifyFen) {
                 throw new \Exception('回调金额与充值单不符');
             }
             ShopRechargeService::markPaid($recharge->toArray(), $payTradeNo);

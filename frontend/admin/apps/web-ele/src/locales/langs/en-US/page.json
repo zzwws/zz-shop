@@ -21,6 +21,8 @@
     "card": "Cards",
     "coupon": "Coupons",
     "order": "Orders",
+    "latepay": "Late Payments",
+    "reversal": "Commission Reversals",
     "bill": "Bills",
     "recharge": "Recharges",
     "withdraw": "Withdrawals",

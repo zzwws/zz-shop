@@ -18,11 +18,28 @@ use OpenSSLAsymmetricKey;
  * 密钥生成兜底：Windows等未设置OPENSSL_CONF环境变量的进程里openssl_pkey_new必然失败
  * （openssl扩展在进程初始化时固化了配置路径，运行中putenv无效），此时以proc_open注入
  * 正确环境拉起 php think rsa:gen 子进程生成（子进程初始化时读到变量即可成功）。
+ *
+ * 安全迁移：密钥文件历史上以 config/rsa/rsa_*.pem 提交过仓库，视为已泄露；现存放于
+ * config/security/rsa_login_private.pem 与 rsa_login_public.pem（不再读取旧路径），文件缺失时
+ * 首次访问自动生成新密钥对——已提交过的旧公钥加密的登录页密文将解密失败，用户重新打开
+ * 登录页（拿到新公钥）即可正常登录，无需人工干预。
  */
 class RsaService
 {
     /** 密钥位数：2048位单块上限245字节，足够容纳用户名/密码及JSON负载，无需分块加密 */
     private const KEY_BITS = 2048;
+
+    /** 密钥相对项目根目录的路径（config/security，与JWT密钥同目录；历史提交过的config/rsa/rsa_*.pem视为已泄露，不再读取） */
+    private const KEY_DIR_RELATIVE = 'config' . DIRECTORY_SEPARATOR . 'security';
+
+    /** 私钥文件名（登录传输加密专用，与店铺等其他用途隔离命名） */
+    private const PRIVATE_FILE = 'rsa_login_private.pem';
+
+    /** 公钥文件名（登录页公开下发，与私钥成对） */
+    private const PUBLIC_FILE = 'rsa_login_public.pem';
+
+    /** openssl配置文件名（Windows下keygen必需，随密钥目录一起迁移） */
+    private const OPENSSL_CONF_FILE = 'openssl.cnf';
 
     /** 负载时间戳允许的最大偏移（秒）：窗口过小会误杀时钟偏慢的客户端，过大则重放窗口变长 */
     private const MAX_DRIFT = 300;
@@ -36,7 +53,7 @@ class RsaService
      */
     public static function publicKey(): string
     {
-        return self::readKey('rsa_public.pem');
+        return self::readKey(self::PUBLIC_FILE);
     }
 
     /**
@@ -46,7 +63,7 @@ class RsaService
      */
     public static function decrypt(string $payload): ?string
     {
-        $privateKey = self::readKey('rsa_private.pem');
+        $privateKey = self::readKey(self::PRIVATE_FILE);
         // 严格模式base64解码：混入非法字符直接判失败，不给变形密文试探空间
         $cipher = base64_decode(trim($payload), true);
         if ($privateKey === '' || $cipher === false || $cipher === '') {
@@ -94,15 +111,18 @@ class RsaService
         }
         // LOCK_EX原子写替代手工加锁：并发首次访问各自原子写完后以盘上最终值为准（后写者胜出），
         // 而密钥读取方每次都从盘上现读现用，保证解密用的私钥与页面下发的公钥同源
-        if (@file_put_contents($dir . DIRECTORY_SEPARATOR . 'rsa_private.pem', $privatePem, LOCK_EX) === false) {
+        $privatePath = $dir . DIRECTORY_SEPARATOR . self::PRIVATE_FILE;
+        if (@file_put_contents($privatePath, $privatePem, LOCK_EX) === false) {
             return false;
         }
-        return @file_put_contents($dir . DIRECTORY_SEPARATOR . 'rsa_public.pem', $publicPem, LOCK_EX) !== false;
+        // 私钥收紧到仅属主可读（Windows FAT等不支持chmod时忽略失败，目录本身不在web根内仍有目录级保护）
+        @chmod($privatePath, 0600);
+        return @file_put_contents($dir . DIRECTORY_SEPARATOR . self::PUBLIC_FILE, $publicPem, LOCK_EX) !== false;
     }
 
     /**
      * 读取密钥文件（不存在时触发生成）
-     * @param string $filename 密钥文件名（rsa_private.pem / rsa_public.pem）
+     * @param string $filename 密钥文件名（rsa_login_private.pem / rsa_login_public.pem）
      * @return string PEM内容；文件缺失、损坏或生成失败时返回空串
      */
     private static function readKey(string $filename): string
@@ -158,7 +178,7 @@ class RsaService
         }
         // 子进程环境继承当前进程并注入OPENSSL_CONF：openssl扩展在子进程初始化时读取该变量，
         // 配置就位后keygen即可成功；cwd设为项目根保证think入口的autoload相对路径可用
-        $env = array_merge((array)getenv(), ['OPENSSL_CONF' => $dir . DIRECTORY_SEPARATOR . 'openssl.cnf']);
+        $env = array_merge((array)getenv(), ['OPENSSL_CONF' => $dir . DIRECTORY_SEPARATOR . self::OPENSSL_CONF_FILE]);
         $process = proc_open(
             [self::cliBinary(), $thinkFile, 'rsa:gen'],
             [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
@@ -182,7 +202,7 @@ class RsaService
         }
         proc_close($process);
         // 以盘上最终产物为准判定成功（子进程写盘后此处现读校验），不依赖子进程输出格式
-        return self::readPem($dir, 'rsa_private.pem') !== '' && self::readPem($dir, 'rsa_public.pem') !== '';
+        return self::readPem($dir, self::PRIVATE_FILE) !== '' && self::readPem($dir, self::PUBLIC_FILE) !== '';
     }
 
     /**
@@ -214,16 +234,19 @@ class RsaService
     }
 
     /**
-     * 密钥存放目录（config/rsa，不在public web根目录内，不可经URL直接访问）
+     * 密钥存放目录（config/security，与JWT签名密钥同目录；不在public web根目录内，不可经URL直接访问）
+     * 历史路径config/rsa已随仓库泄露事件废弃，旧文件仅在部署清理时由安装器/运维移除，代码不再读取
      * @return string 目录绝对路径；目录缺失且创建失败时返回空串
      */
     private static function keyDir(): string
     {
-        $root = rtrim(root_path(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'config' . DIRECTORY_SEPARATOR . 'rsa';
-        // 目录不存在时先创建（全新部署场景）：否则密钥文件写盘会静默失败，登录加密整体不可用
-        if (!is_dir($root) && !@mkdir($root, 0755, true)) {
+        $root = rtrim(root_path(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . self::KEY_DIR_RELATIVE;
+        // 目录不存在时先创建（全新部署场景）：否则密钥文件写盘会静默失败，登录加密整体不可用；
+        // 目录权限收紧到仅属主可访问（0700），目录内是登录传输加密的RSA私钥
+        if (!is_dir($root) && !@mkdir($root, 0700, true) && !is_dir($root)) {
             return '';
         }
+        @chmod($root, 0700);
         return $root;
     }
 }

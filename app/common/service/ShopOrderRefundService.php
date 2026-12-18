@@ -62,7 +62,12 @@ class ShopOrderRefundService
                 'status' => $balance ? ShopOrderService::STATUS_REFUNDED : ShopOrderService::STATUS_REFUND_PENDING,
                 'update_time' => $now,
             ]);
-            // TODO 将退款后的佣金、成长值与历史销售指标处理拆成独立的可审计冲销流程。
+            // 余额退款在此刻即完成实退，佣金同步冲销；在线渠道在后台确认平台退款到账时再冲销。
+            // 冲销顺序放在退款单与订单状态之后：退款是既定事实，佣金追不回只能挂账，不能反过来回滚退款。
+            if ($balance) {
+                ShopCommissionReversalService::reverse($order, ShopCommissionReversalService::SOURCE_BALANCE, $adminId);
+            }
+            // TODO 退款后的成长值与历史销售指标冲销尚未实现，评估口径需与佣金冲销一起设计。
             // 已发卡密和已用优惠券不回补，原实付与原单据保持不变，供对账使用。
             return $balance;
         });
@@ -94,6 +99,8 @@ class ShopOrderRefundService
                 'gateway_no' => $gatewayNo, 'confirm_admin_id' => $adminId, 'refunded_at' => $now, 'update_time' => $now,
             ]);
             ShopOrder::where('id', $orderId)->update(['status' => ShopOrderService::STATUS_REFUNDED, 'update_time' => $now]);
+            // 平台退款经人工确认后才算实退完成，此时才冲销佣金；外部退款已发生，冲销失败只能挂账。
+            ShopCommissionReversalService::reverse($order, ShopCommissionReversalService::SOURCE_GATEWAY, $adminId);
         });
     }
 

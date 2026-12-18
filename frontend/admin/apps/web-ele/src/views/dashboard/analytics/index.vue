@@ -15,6 +15,7 @@ interface ReportData {
   unpaid: number;
   pending_delivery: number;
   pending_refund: number;
+  pending_latepay: number;
   pending_withdraw: number;
   pending_ticket: number;
   today_user: number;
@@ -25,8 +26,22 @@ interface ReportData {
 }
 
 const report = ref<ReportData>();
-const notices = ref<{ title: string; date: string }[]>([]);
-const noticeStatus = ref<'loading' | 'ok' | 'failed' | 'unconfigured'>('loading');
+/** 公告标题片段：颜色等样式由服务端白名单解析，前端只负责渲染。 */
+interface NoticeSegment {
+  bold: boolean;
+  color: null | string;
+  italic: boolean;
+  text: string;
+  underline: boolean;
+}
+interface Notice {
+  date: string;
+  segments: NoticeSegment[];
+  title: string;
+  url: string;
+}
+const notices = ref<Notice[]>([]);
+const noticeStatus = ref<'loading' | 'ok' | 'failed'>('loading');
 const loading = ref(false);
 const error = ref('');
 const chartRef = ref<EchartsUIType>();
@@ -36,6 +51,16 @@ const access = useAccessStore();
 const user = useUserStore();
 const { isDark } = usePreferences();
 const { renderEcharts } = useEcharts(chartRef);
+
+/** 片段样式逐项拼接，未设置颜色时沿用控制台默认文字色。 */
+function segmentStyle(segment: NoticeSegment): Record<string, string> {
+  return {
+    color: segment.color ?? '',
+    'font-style': segment.italic ? 'italic' : '',
+    'font-weight': segment.bold ? '600' : '',
+    'text-decoration': segment.underline ? 'underline' : '',
+  };
+}
 
 /** 金额按接口成交口径展示，不将手续费或成本误称利润。 */
 function money(value: number | string): string {
@@ -48,6 +73,7 @@ const tasks = computed(() => {
   return [
     { label: '待发货订单', value: report.value.pending_delivery, node: 'shop.order/index', path: '/shop/trade/order', status: '1' },
     { label: '待确认退款', value: report.value.pending_refund, node: 'shop.order/index', path: '/shop/trade/order', status: '4' },
+    { label: '迟到支付待对账', value: report.value.pending_latepay, node: 'shop.order/latepay', path: '/shop/trade/latepay', status: '' },
     { label: '待处理提现', value: report.value.pending_withdraw, node: 'shop.withdraw/index', path: '/shop/trade/withdraw', status: '0' },
     { label: '待客服回复', value: report.value.pending_ticket, node: 'shop.ticket/index', path: '/shop/operations/ticket', status: '0' },
   ].map((item) => ({ ...item, allowed: codes.has(item.node) }));
@@ -86,7 +112,7 @@ watch([metric, isDark], drawTrend);
 onMounted(() => {
   void loadReport();
   // 与经营统计独立请求，官网不可用不影响控制台其他内容。
-  void requestClient.get<{ status: 'ok' | 'failed' | 'unconfigured'; notices: { title: string; date: string }[] }>('/index/officialNotices')
+  void requestClient.get<{ status: 'ok' | 'failed'; notices: Notice[] }>('/index/officialNotices')
     .then((result) => { notices.value = result.notices; noticeStatus.value = result.status; })
     .catch(() => { noticeStatus.value = 'failed'; });
 });
@@ -100,8 +126,8 @@ onMounted(() => {
     </header>
     <ElAlert v-if="error" :title="error" type="error" :closable="false" />
     <ElCard shadow="never">
-      <div class="notice-heading"><strong>官网公告</strong><span v-if="noticeStatus === 'loading'">加载中</span><span v-else-if="noticeStatus === 'unconfigured'">暂未接入</span><span v-else-if="noticeStatus === 'failed'">公告加载失败</span><span v-else-if="!notices.length">暂无公告</span></div>
-      <ul v-if="notices.length" class="notice-list"><li v-for="(notice, index) in notices" :key="index"><span>{{ notice.title }}</span><time>{{ notice.date }}</time></li></ul>
+      <div class="notice-heading"><strong>官网公告</strong><span v-if="noticeStatus === 'loading'">加载中</span><span v-else-if="noticeStatus === 'failed'">公告加载失败</span><span v-else-if="!notices.length">暂无公告</span></div>
+      <ul v-if="notices.length" class="notice-list"><li v-for="(notice, index) in notices" :key="index"><component :is="notice.url ? 'a' : 'span'" :href="notice.url || undefined" :target="notice.url ? '_blank' : undefined" :rel="notice.url ? 'noopener noreferrer' : undefined"><span v-for="(segment, segIndex) in notice.segments" :key="segIndex" :style="segmentStyle(segment)">{{ segment.text }}</span></component><time>{{ notice.date }}</time></li></ul>
     </ElCard>
     <template v-if="report">
       <section aria-labelledby="today-title">
@@ -149,7 +175,9 @@ onMounted(() => {
 .notice-heading span, .notice-list time { color: var(--el-text-color-secondary); font-size: 13px; }
 .notice-list { display: grid; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
 .notice-list li { display: flex; justify-content: space-between; gap: 12px; }
-.notice-list li span { overflow-wrap: anywhere; }
+.notice-list li a, .notice-list li span { overflow-wrap: anywhere; }
+.notice-list li a { color: inherit; text-decoration: none; }
+.notice-list li a:hover { color: var(--el-color-primary); text-decoration: underline; }
 .notice-list time { flex: none; }
 .console-heading, .section-heading, .chart-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .console-heading h1 { margin: 0; font-size: 22px; font-weight: 600; }

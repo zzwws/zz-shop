@@ -1,1 +1,0 @@
-import{k as e,mt as t,v as n}from"./runtime-core.esm-bundler-DmSYDkaZ.js";import{t as r}from"./trade-page-DUO4_0N5.js";var i=e({__name:`index`,setup(e){return(e,i)=>(t(),n(r,{resource:`bill`}))}});export{i as default};

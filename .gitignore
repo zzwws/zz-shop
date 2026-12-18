@@ -9,3 +9,9 @@ update.sql
 /runtime
 storage
 /*.zip
+/modify_file
+/config/rsa/*.pem
+/config/security/jwt.key
+/config/security/rsa_login_private.pem
+/config/security/rsa_login_public.pem
+/config/salt.php

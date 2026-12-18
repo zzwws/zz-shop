@@ -21,6 +21,8 @@
     "card": "卡密管理",
     "coupon": "优惠券",
     "order": "订单管理",
+    "latepay": "迟到支付对账",
+    "reversal": "佣金冲销",
     "bill": "账单管理",
     "recharge": "充值记录",
     "withdraw": "提现管理",

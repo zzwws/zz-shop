@@ -101,9 +101,10 @@ export default {
                     // 会员直接按归属查单
                     this.order = await ShopAPI.post('order/detail', { trade_no: tradeNo });
                 } else {
-                    // 游客用下单时记忆的查询密码（下单成功页会带上），按订单号匹配而不是只取最近一单
+                    // 游客查询密码只取本机记忆（下单时保存），不接受 URL 中的密码参数，
+                    // 避免查询密码经支付回跳链接进入浏览器历史与服务器访问日志。
                     const remembered = ShopUtil.findGuestOrder(tradeNo);
-                    const password = (queryCandidates(query.password)[0] || '') || (remembered ? remembered.password : '');
+                    const password = remembered ? remembered.password : '';
                     if (!password) {
                         this.loading = false;
                         this.emptyTip = '请到订单查询页凭订单号与密码查看';

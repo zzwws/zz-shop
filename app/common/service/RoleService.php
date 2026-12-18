@@ -103,6 +103,11 @@ class RoleService
 
     /**
      * 获取当前角色权限（角色/部门二选一：选择了角色走角色权限，未选角色（role=0）走所属部门权限）
+     *
+     * 全链路 fail closed：角色不存在/禁用、部门不存在/禁用、岗位指向错部门一律拒绝，
+     * 不存在"静默退化成部门全量权限"的放行路径——岗位只是部门授权内的细分，部门失效时
+     * 岗位同样无从谈起；用户归属（dept/post）指向已删除的记录时按无权限处理，由管理员
+     * 重新分配归属后恢复，而不是沿用悬挂引用的旧授权。
      * @param string $node 需要查询的节点
      * @return array|bool|string 默认获取当前角色权限，传入$node后返回bool，为true才是验证通过
      */
@@ -110,7 +115,7 @@ class RoleService
     {
         $userInfo = request()->userInfo;
         if (!empty($userInfo['role'])) {
-            // 有角色：走角色权限（原有逻辑不变）
+            // 有角色：走角色权限（角色管理禁用即全角色失效，与后台禁用提示一致）
             $role = \app\common\model\SystemRole::cache(true)->field('auth,status')->where('id', $userInfo['role'])->find();
             if (!$role) {
                 return '获取角色信息失败';
@@ -122,10 +127,11 @@ class RoleService
         } else if (!empty($userInfo['dept'])) {
             // 无角色有部门：走部门权限（校验规则与角色同构，权限集同样来自节点表）
             // 注意此处不能加查询缓存：think-orm主键find的缓存key为"表|id"且与field无关，
-            // 会与Admin::buildAuthData的field('id,status')查询互撞读出残缺字段（auth丢失）
+            // 会与User::buildAuthData的field('id,status')查询互撞读出残缺字段（auth丢失）
             // TODO 部门数量大时可对部门权限做独立缓存优化（显式指定缓存key），当前主键直查代价可忽略
             $dept = \app\common\model\SystemDept::field('auth,status')->where('id', $userInfo['dept'])->find();
             if (!$dept) {
+                // fail closed：部门被删/账号归属悬挂时直接拒绝，不退化为无权限以外的任何兜底
                 return '获取部门信息失败';
             }
             if ($dept['status'] == 0) {
@@ -135,17 +141,20 @@ class RoleService
 
             // 岗位：权限 = 岗位分配的节点 ∩ 部门当前授权（岗位在其部门权限范围内细分授权，
             // 部门新增节点不会自动带给岗位；部门收回节点授权时岗位同步收权，防越权残留）
-            // 岗位禁用/不属于当前部门时忽略岗位、兜底部门全量权限（防换部门后残留旧岗位造成死局）
+            // 岗位不存在/禁用/不属于当前部门一律按无岗位细分处理、直接拒绝（fail closed）：
+            // 岗位是"部门授权的收窄"，岗位状态异常意味着授权边界不可信，放行等于沿用悬挂引用；
+            // 账号重挂岗位或部门后即恢复，无需静默兜底
             // 同样不加查询缓存：主键find缓存key与field无关，会与其他field集查询互撞（同上）
             $postId = intval($userInfo['post'] ?? 0);
             if ($postId) {
                 $post = \app\common\model\SystemPost::field('auth,status,dept_id')->where('id', $postId)->find();
-                if ($post && $post['status'] == 1 && $post['dept_id'] == intval($userInfo['dept'])) {
-                    $authIds = implode(',', array_intersect(
-                        array_filter(explode(',', (string)$post['auth'])),
-                        array_filter(explode(',', (string)$authIds))
-                    ));
+                if (!$post || $post['status'] != 1 || $post['dept_id'] != intval($userInfo['dept'])) {
+                    return '当前岗位不可用';
                 }
+                $authIds = implode(',', array_intersect(
+                    array_filter(explode(',', (string)$post['auth'])),
+                    array_filter(explode(',', (string)$authIds))
+                ));
             }
         } else {
             // 角色与部门均未分配：无任何权限，直接拒绝（防止空权限账号误放行）

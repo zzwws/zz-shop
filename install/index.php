@@ -13,17 +13,348 @@ $title = 'ZzAdmin';
 use think\facade\Db;
 
 define('DS', DIRECTORY_SEPARATOR);
-define('ROOT_PATH', dirname($_SERVER['DOCUMENT_ROOT']) . DS);
+// 安装器位于站点根目录的 install/ 下，直接用自身位置反推根目录。
+// 不依赖 $_SERVER['DOCUMENT_ROOT']：面板、子目录或别名部署时它未必指向 public，反推会落到错误目录。
+define('ROOT_PATH', dirname(__DIR__) . DS);
 define('INSTALL_PATH', ROOT_PATH . 'install' . DS);
-
-require ROOT_PATH . 'vendor/autoload.php';
-require ROOT_PATH . 'vendor/topthink/framework/src/helper.php';
+define('INSTALL_GRANT_COOKIE', 'zz_install_grant');
 
 // 环境要求：与 composer.json 的 "php": "^8.1" 保持一致，扩展为框架与常用功能的最小集合
 const PHP_MIN = '8.1';
 const EXT_REQUIRED = ['pdo', 'pdo_mysql', 'mbstring', 'ctype', 'json', 'curl', 'fileinfo', 'date', 'openssl', 'gd', 'zip', 'bcmath', 'session'];// opcache,sourceguardian,ioncube,swoole
 
-$currentHost = ($_SERVER['SERVER_PORT'] == 443 ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . '/';
+/* ==================================================================
+   安装器入口保护（页面 / env / testDb / install 共用同一道门）
+   ------------------------------------------------------------------
+   1、安装锁存在时一律阻断，独立访问 install/index.php 也不能重新安装；
+   2、默认拒绝一切 HTTP 请求，包括来自 loopback 的请求：反向代理会把
+      REMOTE_ADDR 变成 loopback，且未必转发来源头，"没有转发头"不能证明
+      是直连，因此不能作为放行依据；
+   3、隔离环境的本机安装需运维显式配置 INSTALL_ALLOW_LOCAL=true 才放行，
+      该开关等同于声明"安装器没有暴露在代理之后"，生产环境禁止在反向代理
+      后开启；
+   4、远端安装必须通过可信 HTTPS 提交高熵安装凭证（INSTALL_TOKEN），
+      凭证只接受 POST 表单，不走 query string；HTTPS 只采信 Web 服务器/
+      FastCGI 注入的 HTTPS 变量，不采信客户端可伪造的 X-Forwarded-Proto，
+      也不以 443 端口推测 TLS。反向代理终止 TLS 时，须由运维在受信边界把
+      HTTPS=on 传给 PHP，否则按明文处理；
+   5、授权结果以 HMAC 签名、始终 Secure 的 HttpOnly cookie 保存，凭证不落
+      日志、不进前端源码；PRG 跳转只使用同源单斜杠路径。
+   ================================================================== */
+
+/**
+ * 读取安装器保护配置，系统环境变量优先于根目录 .env
+ *
+ * 支持 INSTALL_TOKEN（高熵安装凭证）与 INSTALL_ALLOW_LOCAL（是否允许隔离环境
+ * 本机直连安装），可写在 .env 顶层或 [ZZ] 段。
+ * 凭证短于 32 字符视为未配置，防止弱口令被暴力猜测。
+ *
+ * TODO: 安装器通常只在部署窗口短暂暴露，暂未做失败次数限制；若需长期暴露在不可信网络，
+ * 应在反向代理或本函数外层增加按来源的失败计数与限速。
+ *
+ * @return array{token:string,allow_local:bool}
+ */
+function installGuardConfig(): array
+{
+    static $config = null;
+    if ($config !== null) {
+        return $config;
+    }
+
+    // 未安装时 .env 可能不存在，解析失败按未配置处理，不影响 token 方式安装
+    $file = [];
+    $envPath = ROOT_PATH . '.env';
+    if (is_file($envPath)) {
+        $parsed = @parse_ini_file($envPath, true, INI_SCANNER_RAW);
+        if (is_array($parsed)) {
+            $file = $parsed;
+        }
+    }
+
+    $read = function (string $key) use ($file): string {
+        // 面板、容器、fastcgi_param 注入的环境变量优先；数组等非字符串值直接忽略
+        foreach ([$_SERVER[$key] ?? null, $_ENV[$key] ?? null, getenv($key)] as $value) {
+            if (is_string($value) && trim($value) !== '') {
+                return trim($value);
+            }
+        }
+        foreach ([$file[$key] ?? null, $file['ZZ'][$key] ?? null] as $value) {
+            if (is_string($value) && trim($value) !== '') {
+                return trim($value);
+            }
+        }
+        return '';
+    };
+
+    // 开关只认显式真值，缺省、空值、拼写错误一律按关闭处理（安全默认）
+    $flag = function (string $value): bool {
+        return in_array(strtolower($value), ['1', 'true', 'on', 'yes'], true);
+    };
+
+    $token = $read('INSTALL_TOKEN');
+    if (strlen($token) < 32) {
+        $token = '';
+    }
+
+    $config = [
+        'token'       => $token,
+        'allow_local' => $flag($read('INSTALL_ALLOW_LOCAL')),
+    ];
+    return $config;
+}
+
+/**
+ * 判断请求是否来自 loopback 或 CLI
+ *
+ * 缺省情况下本函数不参与放行判断：反向代理会把 REMOTE_ADDR 变成 loopback
+ * 且未必转发来源头，"缺少转发头"无法证明请求来自本机。只有在运维显式配置
+ * INSTALL_ALLOW_LOCAL=true（声明安装器不在代理之后）时，才以 loopback/CLI
+ * 作为放行范围；此时若仍出现代理来源头，一律视为经代理访问而不放行。
+ *
+ * @return bool
+ */
+function installIsLoopbackRequest(): bool
+{
+    if (PHP_SAPI === 'cli') {
+        return true;
+    }
+    // 出现代理来源头说明请求并非直连本机，此时 loopback 只是代理地址，
+    // 不满足"隔离环境本机安装"的前提（缺头不放行，有头则明确拒绝）
+    foreach (['HTTP_FORWARDED', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_FORWARDED', 'HTTP_X_REAL_IP', 'HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP', 'HTTP_X_CLIENT_IP', 'HTTP_VIA'] as $header) {
+        if (isset($_SERVER[$header]) && $_SERVER[$header] !== '' && $_SERVER[$header] !== []) {
+            return false;
+        }
+    }
+    $remote = $_SERVER['REMOTE_ADDR'] ?? '';
+    if (!is_string($remote)) {
+        return false;
+    }
+    // ::1、IPv4 映射地址与 127.0.0.0/8 整段都属于 loopback
+    return $remote === '::1' || $remote === '::ffff:127.0.0.1' || (bool)preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $remote);
+}
+
+/**
+ * 判断当前请求是否为可信 HTTPS
+ *
+ * 只采信 Web 服务器 / FastCGI 注入的 HTTPS 变量（反向代理终止 TLS 时，由运维
+ * 在受信边界设置 HTTPS=on 传给 PHP）。不采信客户端可伪造的 X-Forwarded-Proto，
+ * 也不以 443 端口推测 TLS 状态：监听 443 不等于本次请求加密，明文 HTTP 也可能
+ * 落在 443 端口上被拒绝，反向推断会把明文请求误判为安全。HTTPS 变量为
+ * "0"/"off"/"false"/空时均按明文处理。
+ *
+ * @return bool
+ */
+function installIsTrustedHttps(): bool
+{
+    $https = $_SERVER['HTTPS'] ?? '';
+    if (!is_string($https)) {
+        return false;
+    }
+    return !in_array(strtolower(trim($https)), ['', '0', 'off', 'false', 'no'], true);
+}
+
+/**
+ * 读取并规范化表单提交的安装凭证
+ *
+ * 只接受字符串；数组等非字符串提交视为无效凭证并显式拒绝，
+ * 避免隐式类型转换产生 "Array to string conversion" 告警。
+ *
+ * @return string|null 未提交返回 null，已提交返回字符串（非法值归一为空串）
+ */
+function installSubmittedToken(): ?string
+{
+    if (!array_key_exists('install_token', $_POST)) {
+        return null;
+    }
+    return is_string($_POST['install_token']) ? $_POST['install_token'] : '';
+}
+
+/**
+ * 生成授权后跳转的同源路径
+ *
+ * 只保留单斜杠开头的站内路径：拒绝 //host、/\host、控制字符与百分号编码的
+ * 斜杠/反斜杠，避免 PRG 跳转被构造成网络路径跳转。
+ *
+ * @return string 安全的站内路径，非法时回退到站点根路径
+ */
+function installSafeRedirectPath(): string
+{
+    $uri = $_SERVER['REQUEST_URI'] ?? '';
+    if (!is_string($uri) || $uri === '') {
+        return '/';
+    }
+    // 先按原始串截掉查询串与片段，再判断形态：parse_url 会把 //host/x 解析成
+    // http://host/x、把绝对地址解析成其 path，反而掩盖了网络路径跳转
+    $path = preg_split('/[?#]/', $uri, 2)[0];
+    if ($path === '' || $path[0] !== '/') {
+        return '/';
+    }
+    $decoded = rawurldecode($path);
+    if ($decoded === '' || $decoded[0] !== '/' || preg_match('/[\x00-\x1F\x7F]/', $decoded)) {
+        return '/';
+    }
+    // 第二个字符为斜杠或反斜杠时，浏览器/代理可能解析成 //host 形式的网络路径
+    if (strlen($decoded) > 1 && ($decoded[1] === '/' || $decoded[1] === '\\')) {
+        return '/';
+    }
+    if (strpos($decoded, '\\') !== false) {
+        return '/';
+    }
+    return $path;
+}
+
+/**
+ * 校验安装凭证授权 cookie
+ *
+ * cookie 内容为"过期时间.HMAC"，签名密钥由安装凭证派生，服务端不保存会话，
+ * 凭证与签名值都不会写入日志或前端静态源码；非字符串 cookie 直接视为无效。
+ *
+ * @param string $token 安装凭证
+ * @return bool
+ */
+function installGrantValid(string $token): bool
+{
+    if ($token === '') {
+        return false;
+    }
+    $raw = $_COOKIE[INSTALL_GRANT_COOKIE] ?? '';
+    if (!is_string($raw)) {
+        return false;
+    }
+    $parts = explode('.', $raw);
+    if (count($parts) !== 2 || !ctype_digit($parts[0]) || (int)$parts[0] <= time()) {
+        return false;
+    }
+    $expect = hash_hmac('sha256', 'install-grant|' . $parts[0], hash('sha256', $token, true));
+    return hash_equals($expect, $parts[1]);
+}
+
+/**
+ * 下发安装授权 cookie
+ *
+ * 有效期 2 小时，足够完成一次安装；凭证只可能在 HTTPS 下提交，因此始终附带
+ * Secure，另加 HttpOnly 与 SameSite=Strict 防止脚本读取和跨站携带。
+ *
+ * @param string $token 安装凭证
+ * @return void
+ */
+function installGrantIssue(string $token): void
+{
+    $expire = (string)(time() + 7200);
+    $sign   = hash_hmac('sha256', 'install-grant|' . $expire, hash('sha256', $token, true));
+    setcookie(INSTALL_GRANT_COOKIE, $expire . '.' . $sign, [
+        'expires'  => (int)$expire,
+        'path'     => '/',
+        'secure'   => true,
+        'httponly' => true,
+        'samesite' => 'Strict',
+    ]);
+}
+
+/**
+ * 输出统一的拒绝响应并结束请求
+ *
+ * Ajax 返回 JSON 供向导的 fetch 直接提示；页面请求返回凭证输入页。
+ * 页面不回显任何凭证，也不展示环境、目录等安装信息。
+ *
+ * @param string $message      页面提示，为空时使用默认说明
+ * @param bool   $inputAllowed 是否展示凭证输入框（仅在已配置凭证且可信 HTTPS 时展示）
+ * @return void
+ */
+function installDeny(string $message = '', bool $inputAllowed = true): void
+{
+    $ajaxHeader = $_SERVER['HTTP_X_REQUESTED_WITH'] ?? '';
+    $ajax = is_string($ajaxHeader) && strtolower($ajaxHeader) === 'xmlhttprequest';
+
+    http_response_code(403);
+    header('Cache-Control: no-store');
+    header('X-Robots-Tag: noindex, nofollow');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: no-referrer');
+
+    if ($ajax) {
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['code' => 0, 'msg' => '安装器已受保护，请在本机显式开启安装或通过 HTTPS 使用安装凭证'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $safeMessage = htmlspecialchars($message !== '' ? $message : '安装器已受保护，默认拒绝匿名访问。', ENT_QUOTES, 'UTF-8');
+    $formHtml    = '';
+    if ($inputAllowed) {
+        $formHtml = '<form method="post" action="" autocomplete="off">'
+            . '<div class="bg">'
+            . '<p class="desc" style="margin-bottom:12px">请输入运维配置的安装凭证（根目录 .env 的 [ZZ] 段 INSTALL_TOKEN，至少 32 位随机字符）。</p>'
+            . '<input type="password" name="install_token" placeholder="安装凭证" autocomplete="current-password" required style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #dcdfe6;border-radius:3px;font-size:14px">'
+            . '<button type="submit" style="margin-top:14px;padding:10px 20px;border:0;border-radius:3px;background:#3C5675;color:#fff;font-size:14px;cursor:pointer">验证并继续</button>'
+            . '</div>'
+            . '</form>';
+    }
+
+    header('Content-Type: text/html; charset=utf-8');
+    echo '<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>安装向导 · ZzAdmin</title>
+<link rel="stylesheet" href="/static/common/css/install.css" media="all">
+</head>
+<body>
+<div class="content">
+<div class="error">' . $safeMessage . '</div>
+<h2>安装器已受保护</h2>
+' . $formHtml . '
+</div>
+</body>
+</html>';
+    exit;
+}
+
+// 安装锁优先：已安装后安装器彻底关闭，独立访问 install/index.php 也不会再次初始化
+if (is_file(INSTALL_PATH . 'install.lock')) {
+    installDeny('系统已安装完成，安装器已关闭。如需重新安装，请先删除 /install/install.lock。', false);
+}
+
+$installGuard = installGuardConfig();
+$installHttps = installIsTrustedHttps();
+
+// 隔离环境本机安装：必须由运维显式开启 INSTALL_ALLOW_LOCAL 且来源为 loopback/CLI，
+// 该开关不适用于反向代理之后（代理会把 REMOTE_ADDR 变成 loopback）
+$installLocalAllowed = $installGuard['allow_local'] && installIsLoopbackRequest();
+
+if (!$installLocalAllowed) {
+    // 明文 HTTP 既不能匿名安装，也不接收安装凭证，避免凭证在传输链路中泄露
+    if (!$installHttps) {
+        installDeny('安装器已受保护。远端安装必须通过 HTTPS 访问并输入安装凭证；本机安装请在根目录 .env 的 [ZZ] 段设置 INSTALL_ALLOW_LOCAL = true 后重试。', false);
+    }
+    if ($installGuard['token'] === '') {
+        installDeny('安装器已受保护，尚未配置安装凭证（INSTALL_TOKEN）。请在根目录 .env 的 [ZZ] 段配置至少 32 位随机凭证后重试。', false);
+    }
+    // 凭证只从 POST 表单读取：query string 会进入访问日志、Referer 与浏览器历史
+    $submitted = installSubmittedToken();
+    if ($submitted !== null) {
+        if ($submitted !== '' && hash_equals($installGuard['token'], $submitted)) {
+            installGrantIssue($installGuard['token']);
+            // PRG：授权后重定向到同源路径，刷新页面不会重复提交凭证
+            header('Location: ' . installSafeRedirectPath(), true, 302);
+            exit;
+        }
+        installDeny('安装凭证不正确，请向运维确认后重试。');
+    }
+    if (!installGrantValid($installGuard['token'])) {
+        installDeny();
+    }
+}
+
+require ROOT_PATH . 'vendor/autoload.php';
+require ROOT_PATH . 'vendor/topthink/framework/src/helper.php';
+
+// 仅用于生成后台跳转地址与写入站点 URL，不参与入口保护判定：
+// 有 Web 服务器注入的 HTTPS 状态时以它为准，否则按 443 端口兜底
+// TODO: HTTP_HOST 仍来自客户端请求头，写入 system_config.url 前应改为由运维在 .env 配置站点域名
+$currentScheme = installIsTrustedHttps() || (($_SERVER['SERVER_PORT'] ?? '') == 443) ? 'https' : 'http';
+$currentHost   = $currentScheme . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . '/';
 
 /**
  * 判断是否为 Ajax 请求（前端 fetch 统一带 X-Requested-With 头）
@@ -289,6 +620,72 @@ function checkAdminDirectory(string $adminUrl): string
 }
 
 /**
+ * 取得安装互斥锁，必须在写库、删表、改名、写文件等副作用之前调用
+ *
+ * 用 runtime 下的独立互斥文件加 flock 排他锁：不占用 install.lock（安装锁代表
+ * 安装已完成，会影响 envFacts 的安装状态判断），进程��束或异常中断时锁随句柄
+ * 自动释放，不会留下需要人工清理的"僵尸锁"；runtime 在安装成功收尾时才清空，
+ * 且清空发生在互斥锁持有期间，另一个并发安装进程必须先通过取锁前的
+ * install.lock 二次确认或取锁失败被拒，不会与此清理并发执行。
+ *
+ * @return resource|false 成功返回文件句柄，已被占用或无法创建返回 false
+ */
+function acquireInstallLock()
+{
+    $runtime = ROOT_PATH . 'runtime' . DS;
+    if (!is_dir($runtime) && !@mkdir($runtime, 0755, true) && !is_dir($runtime)) {
+        return false;
+    }
+    // 'c' 模式：文件不存在则创建，存在则保留内容并从头打开，不会清空并发方的锁
+    $handle = @fopen($runtime . 'install.mutex', 'c');
+    if ($handle === false) {
+        return false;
+    }
+    // 非阻塞独占：拿不到说明另一个安装请求正在执行，直接拒绝而不是排队等待
+    if (!@flock($handle, LOCK_EX | LOCK_NB)) {
+        fclose($handle);
+        return false;
+    }
+    return $handle;
+}
+
+/**
+ * 释放安装互斥锁
+ *
+ * @param resource|false $handle 锁句柄
+ * @return void
+ */
+function releaseInstallLock($handle): void
+{
+    if (is_resource($handle)) {
+        @flock($handle, LOCK_UN);
+        fclose($handle);
+    }
+}
+
+/**
+ * 使旧运行时密钥失效，必须在安装锁写盘之前、任何副作用之后调用
+ *
+ * 只处理运行时自动生成的三枚新密钥（config/security/ 下的 JWT 签名密钥与登录
+ * 传输 RSA 密钥对，见 TokenService / RsaService）：重装后旧密钥必须失效，缺失时
+ * 运行时会自动重新生成。config/rsa/*.pem、config/salt.php 等历史文件留给运维
+ * 人工处置，安装器不代删。
+ *
+ * @return string 删除失败的文件清单，空串表示全部失效
+ */
+function invalidateRuntimeKeys(): string
+{
+    $failed = [];
+    foreach (['jwt.key', 'rsa_login_private.pem', 'rsa_login_public.pem'] as $keyFile) {
+        $path = ROOT_PATH . 'config' . DS . 'security' . DS . $keyFile;
+        if (is_file($path) && !@unlink($path)) {
+            $failed[] = 'config/security/' . $keyFile;
+        }
+    }
+    return implode('、', $failed);
+}
+
+/**
  * 执行安装（action=install）
  *
  * 校验通过后：清空同名前缀表（覆盖时）→ 导入 install.sql → 初始化管理员 →
@@ -306,6 +703,20 @@ function installAction(array $post)
     $errors = validateParams($post, 'all');
     if (!empty($errors)) {
         jsonOut(['code' => 0, 'msg' => array_values($errors)[0]]);
+    }
+
+    // 互斥必须在任何副作用之前取得：并发请求只有一个能真正初始化，
+    // 避免两个安装流程同时删表、导入 SQL、改名后台目录而互相破坏。
+    $lockHandle = acquireInstallLock();
+    if ($lockHandle === false) {
+        jsonOut(['code' => 0, 'msg' => '另一个安装请求正在执行，请稍后刷新页面确认安装状态，不要重复提交']);
+    }
+    // 安装流程各分支都以 jsonOut 直接结束请求，用 shutdown 回调统一释放互斥锁
+    register_shutdown_function('releaseInstallLock', $lockHandle);
+
+    // 取锁后二次确认安装锁：前一个流程可能在"检查安装锁"与"取互斥锁"之间刚好完成
+    if (is_file(INSTALL_PATH . 'install.lock')) {
+        jsonOut(['code' => 0, 'msg' => '已安装系统，如需重新安装请删除文件：/install/install.lock']);
     }
 
     $cover         = !empty($post['cover']) && $post['cover'] == 1;
@@ -373,6 +784,14 @@ function installAction(array $post)
         jsonOut(['code' => 0, 'msg' => $directoryError]);
     }
 
+    // 使旧运行时密钥失效：放在 checkAdminDirectory 成功之后、任何数据库/部署副作用
+    // 之前（覆盖删表、导入 SQL、改后台目录、写 .env 与安装锁），此时尚未改动任何
+    // 数据与部署文件，失败可以直接报告给用户修正，重试不会留下半初始化环境
+    $keyFailure = invalidateRuntimeKeys();
+    if ($keyFailure !== '') {
+        jsonOut(['code' => 0, 'msg' => '旧运行时密钥删除失败，请检查文件权限后重试：' . $keyFailure]);
+    }
+
     // 覆盖安装：删除同前缀数据表（口径与测试连接的统计一致）
     if ($cover) {
         $sql    = '';
@@ -402,10 +821,12 @@ function installAction(array $post)
         jsonOut(['code' => 0, 'msg' => '系统安装失败：' . $install]);
     }
 
-    // 清空缓存文件与旧密钥（运行时自动重新生成）
+    // 运行时缓存清理：持互斥锁完成，清完再释放（互斥文件就在 runtime 内，先删会让
+    // 并发请求新建一把锁）。安装锁已在 install() 内写盘，二次确认（取锁后检查
+    // install.lock）已保证不会有第二个安装进程并发进入；新后台首次登录时框架按需
+    // 重建缓存，无需为保留缓存而跳过清理。
     do_rmdir(ROOT_PATH . 'runtime', false);
-    is_file(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_private.pem') && unlink(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_private.pem');
-    is_file(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_public.pem') && unlink(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_public.pem');
+    releaseInstallLock($lockHandle);
 
     global $currentHost;
     jsonOut([

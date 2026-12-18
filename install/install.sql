@@ -1316,3 +1316,95 @@ CREATE TABLE IF NOT EXISTS `zz_shop_user_totp` (
 INSERT INTO `zz_system_config` (`k`, `v`)
 SELECT 'shop_totp_schema_ready', '1'
 WHERE NOT EXISTS (SELECT 1 FROM `zz_system_config` WHERE `k` = 'shop_totp_schema_ready');
+
+-- ----------------------------------------------------------------------
+-- 31. 迟到支付异常：订单关闭/待确认退款/已退款后，网关仍回调成功支付。
+-- 资金已到账但订单不再发货、不占用库存，必须独立登记对账事实，禁止静默当作重复回调。
+-- 登记与支付回调同一事务提交；同一订单同渠道同平台流水只记录一次。
+-- 人工流程：运营在支付平台按原渠道原路退款（金额=notify_amount），再在后台
+-- “交易管理 → 迟到支付对账”登记平台退款流水号；确属无需退款的必须填写核销说明。
+CREATE TABLE IF NOT EXISTS `zz_shop_order_latepay` (
+  `id` int(11) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'ID',
+  `order_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '原订单ID',
+  `trade_no` char(18) NOT NULL DEFAULT '' COMMENT '原订单号快照',
+  `user_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '买家会员ID：0游客',
+  `origin_status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '发现时订单状态：1已支付，2已发货，3已关闭，4待确认退款，5已退款',
+  `pay_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '原支付方式ID（对账与退款沿用原渠道）',
+  `pay_name` varchar(32) NOT NULL DEFAULT '' COMMENT '支付方式名称快照',
+  `order_amount` decimal(10,2) UNSIGNED NOT NULL DEFAULT '0.00' COMMENT '订单应付金额（商品金额+手续费）',
+  `notify_amount` decimal(10,2) UNSIGNED NOT NULL DEFAULT '0.00' COMMENT '网关回调成功金额',
+  `pay_trade_no` varchar(64) NOT NULL DEFAULT '' COMMENT '网关平台支付流水号',
+  `notify_time` bigint NOT NULL DEFAULT '0' COMMENT '回调到达时间（秒）',
+  `status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '对账状态：0待处理，1已原路退款，2已核销无需退款',
+  `refund_no` varchar(64) DEFAULT NULL COMMENT '平台退款流水号：未退款时为空',
+  `admin_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '处理管理员ID',
+  `handled_at` bigint NOT NULL DEFAULT '0' COMMENT '处理时间（秒）',
+  `note` varchar(200) NOT NULL DEFAULT '' COMMENT '处理说明',
+  `create_time` bigint NOT NULL DEFAULT '0' COMMENT '创建时间（秒）',
+  `update_time` bigint NOT NULL DEFAULT '0' COMMENT '更新时间（秒）',
+  PRIMARY KEY (`id`),
+  -- (订单, 渠道, 平台支付流水) 唯一：同一订单同一渠道的同一笔到账只登记一次。
+  UNIQUE KEY `uk_order_pay_trade` (`order_id`,`pay_id`,`pay_trade_no`),
+  -- 平台退款流水按渠道内全局唯一，与 zz_shop_order_refund.uk_gateway_refund 口径一致；
+  -- NULL 不参与唯一判定，未退款记录不冲突。
+  UNIQUE KEY `uk_pay_refund_no` (`pay_id`,`refund_no`),
+  KEY `idx_status_create` (`status`,`create_time`),
+  KEY `idx_trade_no` (`trade_no`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='店铺迟到支付对账';
+
+-- ----------------------------------------------------------------------
+-- 32. 推广佣金冲销：订单实退完成（余额立即、平台退款确认时）按原佣金流水与金额幂等冲销。
+-- 余额不足不扣成负数，也不回滚已发生的外部退款，而是挂账（status=0）供后台重试或人工核销；
+-- 凭证异常（缺流水/多笔流水）只登记待人工审计，不自动扣款。一单最多一条记录。
+CREATE TABLE IF NOT EXISTS `zz_shop_commission_reversal` (
+  `id` int(11) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'ID',
+  `order_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '原订单ID',
+  `trade_no` char(18) NOT NULL DEFAULT '' COMMENT '订单号快照',
+  `buyer_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '买家会员ID',
+  `parent_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '佣金收款会员ID（原佣金流水所属会员）',
+  `bill_id` bigint UNSIGNED NOT NULL DEFAULT '0' COMMENT '原佣金流水ID：0表示凭证待人工审计',
+  `amount` decimal(14,2) UNSIGNED NOT NULL DEFAULT '0.00' COMMENT '应冲销佣金金额（原流水金额）',
+  `source` tinyint(1) NOT NULL DEFAULT '0' COMMENT '触发点：0余额退款立即冲销，1平台退款确认时冲销',
+  `status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '冲销状态：0待追偿或待人工审计，1已冲销，2人工核销',
+  `admin_id` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '最后处理管理员ID：0系统自动',
+  `handled_at` bigint NOT NULL DEFAULT '0' COMMENT '处理时间（秒）',
+  `note` varchar(200) NOT NULL DEFAULT '' COMMENT '处理说明',
+  `create_time` bigint NOT NULL DEFAULT '0' COMMENT '创建时间（秒）',
+  `update_time` bigint NOT NULL DEFAULT '0' COMMENT '更新时间（秒）',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_order_id` (`order_id`),
+  KEY `idx_parent_status` (`parent_id`,`status`),
+  KEY `idx_status_create` (`status`,`create_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='店铺推广佣金冲销';
+
+-- 注册迟到支付与佣金冲销权限节点，使用自动分配 ID，不占用现有自定义节点。
+-- 授权必须逐个节点单独 UPDATE：MySQL 多表 UPDATE 对同一角色行只更新一次，
+-- JOIN 六个节点时只会带上其中任意一个 ID，其余节点会静默漏授权。
+INSERT INTO `zz_system_node` (`node`,`title`,`type`,`is_auth`,`create_time`,`update_time`)
+SELECT t.node, t.title, 2, 1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() FROM (
+    SELECT 'shop.order/latepay' AS node, '迟到支付对账' AS title
+    UNION ALL SELECT 'shop.order/latepayconfirm', '确认迟到支付已退款'
+    UNION ALL SELECT 'shop.order/latepaywriteoff', '核销迟到支付'
+    UNION ALL SELECT 'shop.order/commissionreversal', '佣金冲销'
+    UNION ALL SELECT 'shop.order/commissionreversalretry', '重试佣金冲销'
+    UNION ALL SELECT 'shop.order/commissionreversalwriteoff', '人工核销佣金'
+) t
+WHERE NOT EXISTS (SELECT 1 FROM `zz_system_node` n WHERE n.node = t.node);
+UPDATE `zz_system_role` r JOIN `zz_system_node` n ON n.node = 'shop.order/latepay'
+SET r.auth = CONCAT_WS(',', NULLIF(r.auth, ''), n.id)
+WHERE r.id = 1 AND NOT FIND_IN_SET(n.id, COALESCE(r.auth, ''));
+UPDATE `zz_system_role` r JOIN `zz_system_node` n ON n.node = 'shop.order/latepayconfirm'
+SET r.auth = CONCAT_WS(',', NULLIF(r.auth, ''), n.id)
+WHERE r.id = 1 AND NOT FIND_IN_SET(n.id, COALESCE(r.auth, ''));
+UPDATE `zz_system_role` r JOIN `zz_system_node` n ON n.node = 'shop.order/latepaywriteoff'
+SET r.auth = CONCAT_WS(',', NULLIF(r.auth, ''), n.id)
+WHERE r.id = 1 AND NOT FIND_IN_SET(n.id, COALESCE(r.auth, ''));
+UPDATE `zz_system_role` r JOIN `zz_system_node` n ON n.node = 'shop.order/commissionreversal'
+SET r.auth = CONCAT_WS(',', NULLIF(r.auth, ''), n.id)
+WHERE r.id = 1 AND NOT FIND_IN_SET(n.id, COALESCE(r.auth, ''));
+UPDATE `zz_system_role` r JOIN `zz_system_node` n ON n.node = 'shop.order/commissionreversalretry'
+SET r.auth = CONCAT_WS(',', NULLIF(r.auth, ''), n.id)
+WHERE r.id = 1 AND NOT FIND_IN_SET(n.id, COALESCE(r.auth, ''));
+UPDATE `zz_system_role` r JOIN `zz_system_node` n ON n.node = 'shop.order/commissionreversalwriteoff'
+SET r.auth = CONCAT_WS(',', NULLIF(r.auth, ''), n.id)
+WHERE r.id = 1 AND NOT FIND_IN_SET(n.id, COALESCE(r.auth, ''));

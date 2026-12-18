@@ -633,6 +633,8 @@ class ShopOrderService
     /**
      * 【支付成功入账】订单置已支付 -> 累计成长值 -> 推广佣金 -> 自动发货
      * 幂等：重复回调时订单已非待支付直接返回，不重复入账
+     * 迟到支付：订单已关闭/待确认退款/已退款后仍收到成功支付时，不发货、不占库存，
+     * 只在同一订单行锁内登记独立对账异常（见 ShopLatePayService），绝不静默当作重复回调。
      * @param array $order 订单行
      * @param string $payTradeNo 支付平台流水号
      * @return void
@@ -642,12 +644,15 @@ class ShopOrderService
     {
         Db::startTrans();
         try {
-            $row = ShopOrder::lock(true)->find($order['id']);
+            $row = ShopOrder::field('id,user_id,from,commodity_id,card_num,amount,pay_amount,pay_id,pay_name,pay_trade_no,status,trade_no')
+                ->lock(true)->find($order['id']);
             if (!$row) {
                 throw new \Exception('订单不存在');
             }
-            // 非待支付 = 已被处理过（重复回调/手动关闭），直接返回保证回调幂等
+            // 非待支付 = 已被处理过（重复回调/手动关闭），直接返回保证回调幂等；
+            // 但若平台流水与订单已记录的不同，说明这是一笔新的到账，必须登记迟到支付异常。
             if (intval($row['status']) !== self::STATUS_UNPAID) {
+                ShopLatePayService::recordLocked($row->toArray(), $payTradeNo);
                 Db::commit();
                 return;
             }
@@ -655,7 +660,8 @@ class ShopOrderService
             $update = [
                 'status' => self::STATUS_PAID,
                 'pay_time' => time(),
-                'pay_trade_no' => mb_substr($payTradeNo, 0, 64),
+                // 与回调入口同一归一化规则，不截断流水号；余额支付等无流水场景存空串。
+                'pay_trade_no' => ShopPayService::normalizeTradeNo($payTradeNo, true),
                 'update_time' => time(),
             ];
             // 推广佣金：按下级的上级（推广人）当前等级佣金比例计，支付即入推广人余额
@@ -908,24 +914,81 @@ class ShopOrderService
         return $count;
     }
 
+    /** 查单失败限流：同来源（订单维度+IP维度）在窗口内最多失败次数 */
+    const QUERY_FAIL_LIMIT = 8;
+
+    /** 查单失败计数窗口（秒） */
+    const QUERY_FAIL_WINDOW = 900;
+
+    /** 查单来源维度与登录共用"操作+IP"计数前缀（见 self::credentialKey） */
+    private const CREDENTIAL_SCOPE = 'order';
+
     /**
      * 游客/会员凭订单号+查询密码取订单（卡密查看凭证，缺一不可）
+     * 查询/继续支付/文件下载三个入口共用本方法，失败限流因此天然按订单与来源合并计数。
+     * 限流键使用订单号与IP的摘要：缓存键不含凭证原文，日志也不记录凭证内容。
      * @param string $tradeNo 订单号
      * @param string $password 查询密码
      * @return array 脱敏后的订单行，不存在/密码错返回空数组（不区分两种失败，防订单号枚举）
      */
     public static function queryByPassword(string $tradeNo, string $password): array
     {
-        $tradeNo = trim($tradeNo);
+        $tradeNo = self::normalizeTradeNo($tradeNo);
         $password = trim($password);
-        if ($tradeNo === '' || $password === '') {
+        // 订单号超长按无效单号处理：不进数据库查询，也不进入限流计数（避免垃圾输入刷掉正常额度）
+        if ($tradeNo === '' || $password === '' || mb_strlen($password) > 64) {
             return [];
         }
-        $order = ShopOrder::where('trade_no', $tradeNo)->find();
+        $orderKey = self::credentialKey($tradeNo);
+        $sourceKey = self::credentialKey(self::CREDENTIAL_SCOPE . ':' . get_real_ip(true));
+        // 原子预占，先来源后订单：已被来源限制的请求不再消耗任意订单的预算
+        // （同键并发尝试各自拿到递增序号，无检查竞态）；限流组件异常时上抛，入口按不可用处理。
+        // reserve 返回本次预所属的窗口标记，release 原子比对后才退回，旧窗口的成功绝不扣减新窗口。
+        $sourceToken = ThrottleService::reserve($sourceKey, self::QUERY_FAIL_LIMIT, self::QUERY_FAIL_WINDOW);
+        if ($sourceToken === 0) {
+            return [];
+        }
+        $orderToken = ThrottleService::reserve($orderKey, self::QUERY_FAIL_LIMIT, self::QUERY_FAIL_WINDOW);
+        if ($orderToken === 0) {
+            return [];
+        }
+        // 订单号定长校验通过后再查库：错单号同样计入来源维度失败（防穷举订单号段）。
+        $order = preg_match('/\A[0-9]{18}\z/D', $tradeNo) === 1
+            ? ShopOrder::field('id,trade_no,query_password')->where('trade_no', $tradeNo)->find()
+            : null;
         if (!$order || !hash_equals((string)$order['query_password'], $password)) {
             return [];
         }
-        return $order->toArray();
+        // 密码正确：只退回本次成功尝试占用的额度（带窗口标记），不清空整键——同来源/同订单上的
+        // 其他失败尝试预算不受影响，防止借一次成功把积累的失败额度一并抵销。
+        ThrottleService::release($orderKey, $orderToken);
+        ThrottleService::release($sourceKey, $sourceToken);
+        return ShopOrder::where('id', intval($order['id']))->find()->toArray();
+    }
+
+    /**
+     * 规范化订单号输入：去除空白与常见的粘贴杂质，超长输入直接截断为无效值
+     * @param string $tradeNo 原始输入
+     * @return string 规范化后的订单号（无效输入返回空字符串）
+     */
+    protected static function normalizeTradeNo(string $tradeNo): string
+    {
+        // 常见粘贴会带零宽字符或全角数字，先去空白再用摘要限长，避免超长串进入缓存键与SQL。
+        $tradeNo = preg_replace('/\s+/u', '', $tradeNo) ?? '';
+        if (mb_strlen($tradeNo) > 32 || $tradeNo === '') {
+            return '';
+        }
+        return $tradeNo;
+    }
+
+    /**
+     * 凭据失败计数键（订单维度与来源维度共用）：只落摘要，不落原文
+     * @param string $identity 订单号或"范围:IP"
+     * @return string
+     */
+    protected static function credentialKey(string $identity): string
+    {
+        return 'zz_shop_query_fail_' . hash('sha256', self::CREDENTIAL_SCOPE . ':' . $identity);
     }
 
     /**

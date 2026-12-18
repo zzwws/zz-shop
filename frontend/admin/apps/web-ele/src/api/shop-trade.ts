@@ -17,6 +17,16 @@ export function fetchPayDetail(id: number) {
   return requestClient.get<any>('/shop.pay/edit', { params: { id } });
 }
 
+/** 迟到支付待对账与佣金冲销共用订单控制器的列表端点（POST，支持筛选与分页）。 */
+export function fetchReconList(resource: 'commissionreversal' | 'latepay', params: Record<string, any>) {
+  return requestClient.post<{ items: any[]; total: number }>(`/shop.order/${resource}`, params);
+}
+
+/** 对账处理动作：登记平台退款、核销、佣金重试与人工核销。 */
+export function submitReconAction(action: string, data: Record<string, any>) {
+  return requestClient.post<any>(`/shop.order/${action}`, data);
+}
+
 
 /** 导出使用已应用的筛选条件，并识别服务端返回的 JSON 错误。 */
 export async function exportTrade(resource: 'bill' | 'order', search: Record<string, any>) {

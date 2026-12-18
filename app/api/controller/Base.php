@@ -60,6 +60,27 @@ class Base extends CommonController
         return is_string($value) ? $value : '';
     }
 
+    /**
+     * 凭据端点（查单/续付/文件下载）统一只读请求体：POST + JSON 或表单均可，
+     * 绝不合并 URL 参数（对比 params() 会并入 $_GET），避免订单号或查询密码进入访问日志。
+     * 兼容已发布客户端：公共 bundle 的查单、续付、下载均为 JSON POST，行为不变。
+     * @return array 请求体键值数组
+     */
+    protected function credentialBody(): array
+    {
+        if (request()->method(true) !== 'POST') {
+            $this->fail('请使用 POST 提交');
+        }
+        $contentType = strtolower(trim(explode(';', (string)request()->header('content-type', ''), 2)[0]));
+        if ($contentType === 'application/json') {
+            $body = json_decode(request()->getContent(), true);
+            if (!is_array($body)) $this->fail('请求数据格式错误');
+            return $body;
+        }
+        // 表单提交（multipart/x-www-form-urlencoded）：框架已解析进 POST，不含 GET
+        return request()->post(false) ?: [];
+    }
+
     /** 安全接口仅对外展示明确的业务提示，禁止输出 SQL、凭据或其他底层错误。 */
     protected function credentialError(\Throwable $exception): void
     {

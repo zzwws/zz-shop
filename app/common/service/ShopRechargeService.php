@@ -58,19 +58,35 @@ class ShopRechargeService
 
     /**
      * 【充值回调入账】幂等：状态非未支付直接返回
-     * @param array $recharge 充值单行
+     * 行锁内复核关键快照（渠道、平台流水、应付金额），不信任验签前的读快照：
+     * 支付方式被改绑、充值单被并发处理时，以锁内数据为准，避免把余额记到错误渠道。
+     * @param array $recharge 充值单行（需含 id/pay_id/pay_amount）
      * @param string $payTradeNo 支付平台流水号
      * @throws \Exception
      */
     public static function markPaid(array $recharge, string $payTradeNo = ''): void
     {
+        // 与网关入口同一归一化规则：只去首尾空白并校验长度，超长拒绝而不是截断后入账。
+        $payTradeNo = ShopPayService::normalizeTradeNo($payTradeNo);
         Db::startTrans();
         try {
-            $row = ShopUserRecharge::lock(true)->find($recharge['id']);
+            $row = ShopUserRecharge::field('id,user_id,trade_no,amount,pay_id,pay_amount,pay_trade_no,status')
+                ->lock(true)->find($recharge['id']);
             if (!$row) {
                 throw new \Exception('充值单不存在');
             }
+            // 锁内复核：回调渠道必须等于建单绑定的渠道，金额必须等于锁内快照。
+            if (intval($row['pay_id']) !== intval($recharge['pay_id'] ?? $row['pay_id'])) {
+                throw new \Exception('回调渠道与充值单不符');
+            }
+            if (ShopService::toFen($row['pay_amount']) !== ShopService::toFen($recharge['pay_amount'] ?? $row['pay_amount'])) {
+                throw new \Exception('回调金额与充值单不符');
+            }
             if (intval($row['status']) !== 0) {
+                // 已入账：只接受同一笔平台流水的重复通知，其他情况说明存在异常到账。
+                if (trim((string)$row['pay_trade_no']) !== $payTradeNo) {
+                    throw new \Exception('充值单已支付且平台流水不一致，请人工核对');
+                }
                 Db::commit();
                 return;
             }
@@ -80,7 +96,7 @@ class ShopRechargeService
                 'status' => 1,
                 'gift' => ShopService::fenToYuan($giftFen),
                 'pay_time' => time(),
-                'pay_trade_no' => mb_substr($payTradeNo, 0, 64),
+                'pay_trade_no' => $payTradeNo,
                 'update_time' => time(),
             ]);
             // 本金与赠送分两笔流水入账，审计口径与参考实现一致；手续费不进余额

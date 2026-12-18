@@ -59,6 +59,12 @@ class ShopWithdrawService
             if (ShopWithdraw::field('id')->where('user_id', $userId)->where('status', 0)->lock(true)->find()) {
                 throw new \DomainException('您有处理中的提现申请，请等待审核完成');
             }
+            // 有未冲销佣金（退款后余额不足挂账）时先禁止提现，避免"该扣的佣金被提走"。
+            // 本检查只读且已在会员行锁内，锁序仍为 会员 -> 提现单，与佣金冲销一致，不引入反向锁。
+            // TODO 待追偿超过约定期限仍无法扣回的，需运维按后台佣金冲销列表统一复核后人工核销。
+            if (ShopCommissionReversalService::pendingCountOf($userId) > 0) {
+                throw new \DomainException('您有退款后待冲销的推广佣金，暂不能提现，请联系客服处理');
+            }
             if ($amountFen > ShopService::toFen($lockedUser['balance'])) throw new \DomainException('余额不足');
             $tradeNo = ShopService::withdrawNo();
             $withdraw = ShopWithdraw::create([

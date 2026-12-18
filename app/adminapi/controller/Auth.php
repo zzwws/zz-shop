@@ -13,6 +13,7 @@ use app\common\service\RoleService;
 use app\common\service\TokenService;
 use think\captcha\facade\Captcha;
 use app\common\model\SystemUser;
+use DomainException;
 
 /**
  * 登录认证与登录态接口（对接vben前端）：
@@ -92,10 +93,23 @@ class Auth extends CommonController
         if ($guardError !== '') {
             $this->fail($guardError);
         }
-        $admin = SystemUser::field('id,username,nickname,phone,email,head_img,pid,role,dept,post,data_scope,remarks,login_time')->findOrFail($admin['id']);
-        // 前端通过响应体保存访问令牌；仅供刷新使用的会话 Cookie 不需要暴露给脚本。
+        $admin = SystemUser::field('id,username,nickname,phone,email,head_img,pid,role,dept,post,data_scope,remarks,login_time,password')->findOrFail($admin['id']);
+        // 签发前在用户行锁事务内复核密码：attempt校验与issue签发之间的窗口内密码可能被并发修改
+        // （旧凭据持有者与新凭据持有者各有有效会话），行锁把"复核密码"与"签发token"串行化在
+        // 改密事务的提交序之后，锁内哈希即提交时哈希；复核不过直接拒绝，无需签发后吊销
         $options = ['renewable' => !empty($post['keep_login']), 'httponly' => true];
-        $token = TokenService::issue(['id' => $admin['id']], $options);
+        $token = null;
+        try {
+            $token = \app\adminapi\service\RoleIntegrityService::issueTokenWithLock(
+                (int)$admin['id'],
+                (string)$admin['password'],
+                $password,
+                $options
+            );
+        } catch (DomainException $e) {
+            add_log('adminapi登录失败，用户名：' . $username . '，原因：' . $e->getMessage(), $admin['id']);
+            $this->fail($e->getMessage());
+        }
         if (!$token) {
             add_log('adminapi登录签发token失败，用户名：' . $username, $admin['id']);
             $this->fail('登录失败，请稍后重试');
@@ -108,13 +122,17 @@ class Auth extends CommonController
     }
 
     /**
-     * 退出登录：服务端吊销当前token（占位压制，被顶token与泄露副本同步失效）
+     * 退出登录：服务端吊销当前登录谱系（被顶token与泄露副本随谱系失效）
+     * 吊销结果如实上报：缓存写失败时旧会话仍可用，必须让前端知道退出未完成（可重试）
      */
     public function logout()
     {
         $authorization = trim((string)request()->header('authorization', ''));
         $token = stripos($authorization, 'bearer ') === 0 ? trim(substr($authorization, 7)) : null;
-        TokenService::logout($token);
+        if (!TokenService::logout($token)) {
+            add_log('adminapi退出登录失败：服务端吊销未完成', (int)(request()->userInfo['id'] ?? 0));
+            $this->fail('退出失败，请重试');
+        }
         $this->ok('');
     }
 

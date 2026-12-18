@@ -17,6 +17,9 @@ class ShopUserService
     /** 同一IP登录失败限流：窗口秒数与次数 */
     const LOGIN_LIMIT_WINDOW = 600;
     const LOGIN_LIMIT_TIMES = 10;
+
+    /** 会员登录失败计数范围：与后台"操作+IP"计数同形，避免与其他业务计数串味 */
+    private const LOGIN_SCOPE = 'user';
     private const AUTH_FIELDS = 'id,username,email,phone,balance,total_recharge,level_id,invite_code,avatar,create_time';
     private const RESET_TTL = 600;
     private const RESET_LIMIT = 5;
@@ -96,6 +99,8 @@ class ShopUserService
 
     /**
      * 会员登录（用户名/邮箱/手机号任一登录）
+     * 失败限流按"会员+IP"与"IP"两个维度共同计数：账号维度防分布式换IP爆破单账号，
+     * IP维度防单机穷举他人账号；不存在的账号同样计入会员维度（键为账号摘要），提示保持一致不泄露存在性。
      * @param string $account 登录账号
      * @param string $password 密码
      * @param string $totpCode 已绑定会员的动态码
@@ -104,23 +109,45 @@ class ShopUserService
      */
     public static function login(string $account, string $password, string $totpCode = ''): array
     {
-        // 同IP限流：窗口内失败达到上限直接拒绝（成功登录不清零计数，窗口自然过期）
-        $ipKey = 'zz_shop_login_ip_' . md5(get_real_ip());
-        if (intval(cache($ipKey)) >= self::LOGIN_LIMIT_TIMES) {
+        $ip = get_real_ip(true);
+        $ipKey = self::loginFailKey(self::LOGIN_SCOPE . ':ip:' . $ip);
+        // IP维度原子预占（成功不退回，按固定总尝试窗生效）：序号超预算直接拒绝
+        // （同键并发尝试各自拿到递增序号，无检查竞态）；限流组件异常时上抛，入口按不可用处理。
+        if (ThrottleService::reserve($ipKey, self::LOGIN_LIMIT_TIMES, self::LOGIN_LIMIT_WINDOW) === 0) {
             throw new \DomainException('登录尝试过于频繁，请10分钟后再试');
         }
         $account = trim($account);
         $user = $account !== '' ? ShopUser::field(self::AUTH_FIELDS . ',password,status')->where('username|email|phone', '=', $account)->find() : null;
+        // 会员维度计数键：解析到会员用ID，未解析到用账号摘要——两者都不泄露账号存在性（键内容不外发）。
+        $userKey = self::loginFailKey(self::LOGIN_SCOPE . ':uid:' . ($user ? (int)$user['id'] : hash('sha256', mb_strtolower($account))));
+        $userToken = ThrottleService::reserve($userKey, self::LOGIN_LIMIT_TIMES, self::LOGIN_LIMIT_WINDOW);
+        if ($userToken === 0) {
+            throw new \DomainException('登录尝试过于频繁，请10分钟后再试');
+        }
         if (!$user || !password_verify($password, $user['password'])) {
-            cache($ipKey, intval(cache($ipKey)) + 1, self::LOGIN_LIMIT_WINDOW);
             throw new \DomainException('账号或密码错误');
         }
         if (intval($user['status']) !== 1) {
+            // 封禁账号不消耗失败额度：密码已验证正确，不属于凭据失败。
             throw new \DomainException('账号已被封禁，请联系客服');
         }
-        // 在会员行锁内复核密码及动态码，防止重置或绑定变更与签发会话交错。
+        // 密码正确：只退回会员维度的本次预占额度（带窗口标记，旧窗口不扣新窗口）；
+        // IP 维度保留计数（同IP上其他账号的尝试预算不因本次成功被抵销），窗口自然过期后恢复。
+        // 会员维度若在 TOTP 前退回，攻击者的动态码尝试会被错误抵销，因此退回放在
+        // ShopSessionService::issue 完整成功（TOTP 已消费）之后。
         ShopSessionService::issue((int)$user['id'], $password, $totpCode);
+        ThrottleService::release($userKey, $userToken);
         return $user->hidden(['password'])->toArray();
+    }
+
+    /**
+     * 登录失败计数键（会员维度与IP维度共用前缀）：只落摘要，不落账号原文或IP原文
+     * @param string $identity "范围:会员ID"或"范围:摘要"
+     * @return string
+     */
+    private static function loginFailKey(string $identity): string
+    {
+        return 'zz_shop_login_fail_' . hash('sha256', $identity);
     }
 
     /**

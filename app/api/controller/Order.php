@@ -84,12 +84,12 @@ class Order extends Base
 
     /**
      * 继续支付：未支付订单重新获取支付地址（游客凭订单号+查询密码；会员凭归属）
-     * 参数：trade_no、password(游客必填)
+     * 参数：trade_no、password(游客必填)，只接受请求体，避免凭证落入URL与访问日志
      */
     public function pay()
     {
-        $param = $this->params();
-        $order = $this->findOrder((string)($param['trade_no'] ?? ''), (string)($param['password'] ?? ''));
+        $param = $this->credentialBody();
+        $order = $this->findOrder($this->bodyString($param, 'trade_no'), $this->bodyString($param, 'password'));
         if (intval($order['status']) !== ShopOrderService::STATUS_UNPAID) {
             $this->fail('订单不是待支付状态');
         }
@@ -107,11 +107,12 @@ class Order extends Base
 
     /**
      * 订单查询（游客）：订单号 + 查询密码 双凭证，缺一不可
+     * 凭证只取请求体：URL 传参不再生效，避免密码落入浏览器历史与服务器访问日志
      */
     public function query()
     {
-        $param = $this->params();
-        $order = ShopOrderService::queryByPassword((string)($param['trade_no'] ?? ''), (string)($param['password'] ?? ''));
+        $param = $this->credentialBody();
+        $order = $this->queryByPasswordGuarded($this->bodyString($param, 'trade_no'), $this->bodyString($param, 'password'));
         if (!$order) {
             $this->fail('订单不存在或查询密码错误');
         }
@@ -298,14 +299,15 @@ class Order extends Base
         if (!request()->isPost()) {
             $this->fail('请求方式错误');
         }
-        $param = $this->params();
-        $password = (string)($param['password'] ?? '');
+        // 查询密码只取请求体：兼容旧客户端的表单提交，但不接受URL传参
+        $param = $this->credentialBody();
+        $password = $this->bodyString($param, 'password');
         // 查单页即便已有会员登录态，也允许凭订单号和密码下载对应游客订单。
         if ($password !== '') {
-            $order = ShopOrderService::queryByPassword((string)($param['trade_no'] ?? ''), $password);
+            $order = $this->queryByPasswordGuarded($this->bodyString($param, 'trade_no'), $password);
             if (!$order) $this->fail('订单不存在或查询密码错误');
         } else {
-            $order = $this->findOrder((string)($param['trade_no'] ?? ''), '');
+            $order = $this->findOrder($this->bodyString($param, 'trade_no'), '');
         }
         if (intval($order['status']) !== ShopOrderService::STATUS_DELIVERED) {
             $this->fail('文件不可下载');
@@ -355,11 +357,29 @@ class Order extends Base
             }
             $this->fail('订单不存在');
         }
-        $order = ShopOrderService::queryByPassword($tradeNo, $password);
+        $order = $this->queryByPasswordGuarded($tradeNo, $password);
         if (!$order) {
             $this->fail('订单不存在或查询密码错误');
         }
         return $order;
+    }
+
+    /**
+     * 凭密码取订单的统一入口：把限流组件异常转成统一的不可用提示
+     * （fail-closed：限流不可用时凭据端点不放行，且不回显底层错误细节）
+     * @param string $tradeNo 订单号
+     * @param string $password 查询密码
+     * @return array 订单行，查无此单/密码错/超限返回空数组
+     */
+    protected function queryByPasswordGuarded(string $tradeNo, string $password): array
+    {
+        try {
+            return ShopOrderService::queryByPassword($tradeNo, $password);
+        } catch (\Throwable $e) {
+            // 只记录异常类型，订单号与密码不落日志。
+            trace('游客查单失败：' . get_class($e), 'error');
+            $this->fail('查询暂时不可用，请稍后再试', null, -1, 503);
+        }
     }
 
     /** 按订单批量读取已售文件的公开名称，不返回私有存储路径。 */

@@ -11,10 +11,10 @@ use think\facade\Db;
 /** 经营报表汇总接口，仅返回统计数据。 */
 class Index extends CommonController
 {
-    /** 官网公告仅从服务端配置来源读取，与后台站内通知互不影响。 */
+    /** 官网公告接口由官方固定提供，不接受站点或用户配置。 */
     public function officialNotices()
     {
-        $this->ok(OfficialNoticeService::get(trim((string)env('zz.official_notice_url', ''))));
+        $this->ok(OfficialNoticeService::get());
     }
 
     /** 顶栏待办的计数与筛选状态跟随列表权限，无权限的项目不查也不返回。 */
@@ -33,6 +33,8 @@ class Index extends CommonController
         $tasks = [
             'pending_delivery' => ['shop_order', 'shop.order/index', ShopOrderService::STATUS_PAID],
             'pending_refund' => ['shop_order', 'shop.order/index', ShopOrderService::STATUS_REFUND_PENDING],
+            // 迟到支付对账：资金已到账但订单不再发货，必须进入待办提醒，不能被静默忽略。
+            'pending_latepay' => ['shop_order_latepay', 'shop.order/latepay', 0],
             'pending_withdraw' => ['shop_withdraw', 'shop.withdraw/index', 0],
             'pending_ticket' => ['shop_ticket', 'shop.ticket/index', 0],
         ];

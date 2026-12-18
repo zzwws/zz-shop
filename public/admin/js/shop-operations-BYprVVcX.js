@@ -1,1 +1,0 @@
-import{o as e}from"./bootstrap-CQdehsTs.js";function t(t,n){return e.post(`/shop.${t}/index`,n)}function n(t,n,r){return e.post(`/shop.${t}/${n}`,r)}function r(t,n,r={}){return e.get(`/shop.${t}/${n}`,{params:r})}export{t as n,n as r,r as t};

@@ -1,1 +1,0 @@
-import{k as e,mt as t,v as n}from"./runtime-core.esm-bundler-DmSYDkaZ.js";import{t as r}from"./trade-page-Bf7IYzKF.js";var i=e({__name:`index`,setup(e){return(e,i)=>(t(),n(r,{resource:`order`}))}});export{i as default};

@@ -129,17 +129,21 @@ class User extends CommonController
         }
 
         // 层级约束：非超级管理员不能创建超级管理员账号（防授权角色提权）
-        if (request()->userInfo['role'] != AdminConstant::SUPER_ADMIN_ROLE && $param['role'] == AdminConstant::SUPER_ADMIN_ROLE) {
+        if (request()->userInfo['role'] != AdminConstant::SUPER_ADMIN_ROLE && $this->normalizedRoleId($param['role'] ?? null) === AdminConstant::SUPER_ADMIN_ROLE) {
             add_log('添加管理员失败，原因：没有权限添加超级管理员');
             $this->fail('没有权限添加超级管理员');
         }
 
         // 新增只走角色授权：部门/岗位/数据权限/上级由服务端按既有策略兜底，不接收前端值
-        $role = intval($param['role'] ?? 0);
+        // 角色ID先严格规范化（纯数字正整数），再在事务内行锁核对启用与授权子集（见saveUserWithIntegrity）
+        $role = $this->normalizedRoleId($param['role'] ?? null);
         if (!$role) {
             add_log('添加管理员失败，原因：未选择角色');
             $this->fail('请选择角色');
         }
+        // 即时校验给用户明确提示（角色不存在/禁用/超管保护/授权子集）；
+        // 校验与落库之间的竞态由事务内行锁复核兜底（saveUserWithIntegrity）
+        $this->assertRoleAssignable($role);
 
         $data = [
             'head_img' => zz_safe_file_path($param['head_img'] ?? '') ?: $this->headImg,
@@ -153,11 +157,13 @@ class User extends CommonController
             'role' => $role,
             'dept' => 0,
             'post' => 0,
-            'data_scope' => 2,
+            // 新增同样走数据权限校验：前端未提交时取默认2，提交了则不得超出操作者自身范围
+            'data_scope' => $this->buildDataScope($param, 0),
             'remarks' => $param['remarks'],
         ];
         try {
-            $res = RoleIntegrityService::saveUser($role, fn() => $this->model->save($data));
+            // 事务内行锁核对角色存在且启用、授权子集不越权后落库（与编辑同一入口，见方法注释）
+            $res = RoleIntegrityService::saveUserWithIntegrity($role, fn() => $this->model->save($data));
         } catch (DomainException $e) {
             $error = $e->getMessage();
         }
@@ -207,7 +213,8 @@ class User extends CommonController
             $this->fail('账号已存在');
         }
 
-        $user_info = $this->model->field('status,head_img,role')->where('id', $param['id'])->find();
+        // password字段一并读出：密码重置分支需要在changeUserPassword内以当前哈希做行锁复核
+        $user_info = $this->model->field('status,head_img,role,password')->where('id', $param['id'])->find();
         if (!$user_info) {
             $this->fail('没有找到该用户');
         }
@@ -220,7 +227,7 @@ class User extends CommonController
         // 层级+归属约束（与表单渲染分支共用，见assertUserEditable）
         $this->assertUserEditable(intval($param['id']));
         // 防提权补充：非超管不能把账号改为超级管理员（assertUserEditable只拦目标是存量超管的场景）
-        if (request()->userInfo['role'] != AdminConstant::SUPER_ADMIN_ROLE && $param['role'] == AdminConstant::SUPER_ADMIN_ROLE) {
+        if (request()->userInfo['role'] != AdminConstant::SUPER_ADMIN_ROLE && $this->normalizedRoleId($param['role'] ?? null) === AdminConstant::SUPER_ADMIN_ROLE) {
             add_log('修改管理员失败，原因：没有权限修改超级管理员账号');
             $this->fail('没有权限修改超级管理员账号');
         }
@@ -252,8 +259,31 @@ class User extends CommonController
             $data['password'] = password_hash($param['password'], PASSWORD_BCRYPT);
         }
         $head_img = $user_info->head_img;
+        $newPasswordHash = null;
+        if (!empty($data['password'])) {
+            $newPasswordHash = $data['password'];
+            unset($data['password']);
+        }
+        $res = false;
         try {
-            $res = RoleIntegrityService::saveUser($authData['role'], fn() => $this->saveExisting('id', $param['id'], $data, true));
+            // 资料/角色与改密共用一个外层事务（think-orm事务计数支持嵌套）：
+            // saveUserWithIntegrity锁角色行完成授权校验，changeUserPassword锁用户行完成
+            // 哈希复核与写入，任一环节抛 DomainException（角色失效/哈希冲突/吊销失败）整体回滚，
+            // 绝不出现"资料已改而密码未改"或"密码已改而旧会话仍可用"的中间态
+            $res = RoleIntegrityService::saveUserWithIntegrity($authData['role'], function () use ($param, $data, $newPasswordHash, $user_info) {
+                if (!$this->saveExisting('id', $param['id'], $data, true)) {
+                    return false;
+                }
+                if ($newPasswordHash !== null) {
+                    RoleIntegrityService::changeUserPassword(
+                        (int)$param['id'],
+                        (string)$user_info['password'],
+                        $newPasswordHash,
+                        ['id' => $param['id']]
+                    );
+                }
+                return true;
+            });
         } catch (DomainException $e) {
             $error = $e->getMessage();
         }
@@ -270,10 +300,6 @@ class User extends CommonController
                 if ($head_img != $this->headImg) {
                     UploadService::del($head_img);
                 }
-            }
-            // 重置了密码即吊销目标账号全部旧会话：token不含密码信息，不吊销则旧token在周期内仍可登录
-            if (!empty($data['password'])) {
-                TokenService::revoke(['id' => $param['id']]);
             }
             add_log('修改管理员成功，用户名：' . $param['username']);
             $this->ok('', '修改成功');
@@ -424,13 +450,22 @@ class User extends CommonController
             $this->fail('密码不能为空');
         }
 
-        $res = $this->saveExisting('id', request()->userInfo['id'], $data, true);
-        if (!$res) {
-            add_log('修改密码失败，用户名：' . $username);
-            $this->fail('修改失败');
-        } else {
-            // 改密即吊销本账号全部旧会话（含其他端被窃取的token副本），前端收到成功后引导重新登录
-            TokenService::revoke(['id' => request()->userInfo['id']]);
+        $res = null;
+        try {
+            // 行锁内复核当前哈希、写入新哈希、吊销旧会话后一并提交（见changeUserPassword注释）：
+            // 与并发改密互相覆盖、吊销失败留下"已改密但旧会话可用"的窗口都在事务内关闭
+            RoleIntegrityService::changeUserPassword(
+                (int)request()->userInfo['id'],
+                (string)$oldPassword,
+                $data['password'],
+                ['id' => request()->userInfo['id']]
+            );
+            $res = true;
+        } catch (DomainException $e) {
+            add_log('修改密码失败，用户名：' . $username . '，原因：' . $e->getMessage());
+            $this->fail($e->getMessage());
+        }
+        if ($res) {
             TokenService::clearCookie();
             add_log('修改密码成功，用户名：' . $username);
             $this->ok('', '修改成功');
@@ -449,7 +484,9 @@ class User extends CommonController
      */
     protected function buildAuthData($param, $editId = 0)
     {
-        $role = intval($param['role'] ?? 0);
+        // 角色ID严格规范化：只接受纯数字正整数（"1abc"、"1.0"、"+1"、数组、布尔一律视为未提交），
+        // 避免 intval 截断把 "1abc" 解析成超级管理员角色1
+        $role = $this->normalizedRoleId($param['role'] ?? null);
         // 编辑时角色未提交则沿用账号原值：角色账号保持角色模式，部门账号保持部门模式，
         // 避免前端只提交角色字段时把部门授权账号清空（权限被清除）
         if (!$role && $editId) {
@@ -458,12 +495,18 @@ class User extends CommonController
         if ($role) {
             // 授权范围约束（RBAC最小授权）：非超管所选角色的节点集必须在其自身权限范围内，
             // 否则可把账号挂到全权角色完成提权（含"编辑自己换角色"的自我提权链）
+            // 角色是否启用与授权子集在事务内行锁复核（见RoleIntegrityService::saveUserWithIntegrity），
+            // 此处仅做即时提示，避免明显无效的提交白跑一次事务
             $roleData = ['role' => $role, 'dept' => 0, 'post' => 0, 'data_scope' => $this->buildDataScope($param, $editId)];
             if (request()->userInfo['role'] != AdminConstant::SUPER_ADMIN_ROLE) {
-                $roleRow = SystemRole::field('auth')->where('id', $role)->find();
+                $roleRow = SystemRole::field('auth,status')->where('id', $role)->find();
                 if (!$roleRow) {
                     add_log('保存管理员失败，原因：所选角色不存在');
                     $this->fail('所选角色不存在');
+                }
+                if ($roleRow['status'] == 0) {
+                    add_log('保存管理员失败，原因：所选角色已被禁用');
+                    $this->fail('所选角色已被禁用');
                 }
                 if (!RoleIntegrityService::authWithinOwn((string)$roleRow['auth'])) {
                     add_log('保存管理员失败，原因：所选角色权限超出自身权限范围');
@@ -564,6 +607,56 @@ class User extends CommonController
         if (!in_array($id, $this->model->getUserSon(request()->userInfo['id']))) {
             add_log('操作管理员失败，原因：目标账号不属于当前用户管理范围');
             $this->fail('没有权限操作该账号');
+        }
+    }
+
+    /**
+     * 规范化前端提交的角色ID：只接受纯数字正整数字符串/整数（"1"、"01"、" 1"等以外的形态一律拒绝）
+     * 为什么不用intval：intval会把"1abc"、"1.9"截断成1（超级管理员角色ID），
+     * 恶意或异常输入借截断命中超管角色即可越过"非超管不能分配超管角色"的层级约束
+     * @param mixed $raw 前端原始值（字符串/整数/数组等任意形态）
+     * @return int 合法角色ID；未提交或形态非法返回0（按"未选择角色"处理）
+     */
+    protected function normalizedRoleId($raw): int
+    {
+        if (is_int($raw)) {
+            return $raw > 0 ? $raw : 0;
+        }
+        if (!is_string($raw) || !preg_match('/\A[1-9][0-9]*\z/D', $raw)) {
+            return 0;
+        }
+        $role = (int)$raw;
+        // 超出int范围的提交（如超长数字串）按非法处理，防止溢出后取模落进合法ID
+        return (string)$role === $raw ? $role : 0;
+    }
+
+    /**
+     * 即时校验角色可分配性（存在、启用、非超管时的授权子集），与事务内行锁复核构成双保险：
+     * 本方法给用户即时提示，事务内复核（saveUserWithIntegrity）兜住"校验与落库之间角色被禁用/收权"的竞态
+     * 超级管理员角色保护：非超管不能把账号挂到超管角色（分配面约束，与层级约束互补）
+     * @param int $role 已规范化的角色ID
+     * @return void 校验不通过直接中断请求
+     */
+    protected function assertRoleAssignable(int $role): void
+    {
+        $roleRow = SystemRole::field('auth,status')->where('id', $role)->find();
+        if (!$roleRow) {
+            add_log('保存管理员失败，原因：所选角色不存在');
+            $this->fail('所选角色不存在');
+        }
+        if ($roleRow['status'] == 0) {
+            add_log('保存管理员失败，原因：所选角色已被禁用');
+            $this->fail('所选角色已被禁用');
+        }
+        if (request()->userInfo['role'] != AdminConstant::SUPER_ADMIN_ROLE) {
+            if ($role === AdminConstant::SUPER_ADMIN_ROLE) {
+                add_log('保存管理员失败，原因：没有权限分配超级管理员角色');
+                $this->fail('没有权限分配超级管理员角色');
+            }
+            if (!RoleIntegrityService::authWithinOwn((string)$roleRow['auth'])) {
+                add_log('保存管理员失败，原因：所选角色权限超出自身权限范围');
+                $this->fail('所选角色的权限超出您的权限范围');
+            }
         }
     }
 

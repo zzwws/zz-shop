@@ -2,11 +2,17 @@ import type { RouteRecordRaw } from 'vue-router';
 
 const pages = import.meta.glob('#/views/shop/**/*.vue');
 
+/** 按视图路径取页面组件，菜单增删只需调整视图文件。 */
+function shopView(view: string) {
+  return Object.entries(pages).find(([path]) => path.endsWith(`/views/shop/${view}.vue`))?.[1] as
+    | (() => Promise<any>)
+    | undefined;
+}
+
 /** 将菜单、页面和后端权限节点放在同一处，避免路由与授权名单各自维护。 */
 function shopRoute(resource: string, title: string, icon: string, view: string): RouteRecordRaw {
-  const component = Object.entries(pages).find(([path]) => path.endsWith(`/views/shop/${view}.vue`))?.[1];
   return {
-    component: component as () => Promise<any>,
+    component: shopView(view) as () => Promise<any>,
     meta: {
       authNode: `shop.${resource}/${resource === 'config' ? 'edit' : 'index'}`,
       // 状态是列表筛选条件，不为同一个待办列表开多个标签页。
@@ -16,6 +22,20 @@ function shopRoute(resource: string, title: string, icon: string, view: string):
     },
     name: `Shop-${resource}`,
     path: resource,
+  };
+}
+
+/**
+ * 迟到支付与佣金冲销挂在订单控制器下（节点 shop.order/latepay、shop.order/commissionreversal），
+ * 与订单列表共享业务归属，但各自是独立页面，因此单独声明节点而不套用 shopRoute 的 index 约定。
+ */
+function reconRoute(name: string, title: string, icon: string, view: string, authNode: string): RouteRecordRaw {
+  return {
+    component: shopView(view) as () => Promise<any>,
+    meta: { authNode, fullPathKey: true, icon, title },
+    name,
+    // 视图路径形如 trade/latepay/index，二级目录即对外路径。
+    path: view.split('/')[1] as string,
   };
 }
 
@@ -35,6 +55,8 @@ const routes: RouteRecordRaw[] = [
     meta: { title: 'page.shop.trade', icon: 'lucide:wallet', order: 20 },
     children: [
       shopRoute('order', 'page.shop.order', 'lucide:shopping-bag', 'trade/order/index'),
+      reconRoute('Shop-latepay', 'page.shop.latepay', 'lucide:circle-alert', 'trade/latepay/index', 'shop.order/latepay'),
+      reconRoute('Shop-reversal', 'page.shop.reversal', 'lucide:undo-2', 'trade/reversal/index', 'shop.order/commissionreversal'),
       shopRoute('bill', 'page.shop.bill', 'lucide:receipt-text', 'trade/bill/index'),
       shopRoute('recharge', 'page.shop.recharge', 'lucide:circle-plus', 'trade/recharge/index'),
       shopRoute('withdraw', 'page.shop.withdraw', 'lucide:banknote', 'trade/withdraw/index'),

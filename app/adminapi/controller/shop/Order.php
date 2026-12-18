@@ -7,6 +7,8 @@ use app\common\model\ShopCommodity;
 use app\common\model\ShopOrder;
 use app\common\model\ShopOrderRefund;
 use app\common\model\ShopUser;
+use app\common\service\ShopCommissionReversalService;
+use app\common\service\ShopLatePayService;
 use app\common\service\ShopOrderRefundService;
 use app\common\service\ShopOrderService;
 use app\common\service\ShopPurchaseFields;
@@ -84,6 +86,7 @@ class Order extends CommonController
             ? ShopOrderRefundService::paymentEvidence($row->toArray()) : ['method' => null, 'text' => '无实付凭证'];
         // API 应用路径与旧后台别名不同，直接按共享权限节点判断。
         $canRefund = \app\common\service\RoleService::auth('shop.order/refund') === true;
+        $canLatePay = \app\common\service\RoleService::auth('shop.order/latepay') === true;
         $this->ok([
             'row' => $row, 'user' => $user, 'commodity' => $commodity, 'refund' => $refund,
             'purchase_data' => $purchaseData,
@@ -91,7 +94,176 @@ class Order extends CommonController
             'refundEvidence' => $refund ? ShopOrderRefundService::refundEvidence($refund->toArray(), $row->toArray()) : '',
             'showStartRefund' => $canRefund && $payment['method'] !== null && in_array(intval($row['status']), [1, 2], true),
             'showConfirmRefund' => $canRefund && $refund && intval($row['status']) === ShopOrderService::STATUS_REFUND_PENDING,
+            // 迟到支付与佣金冲销只对有对应权限的管理员展示，金额与流水均为服务端快照。
+            'latepay' => $canLatePay ? ShopLatePayService::listOfOrder(intval($row['id'])) : [],
+            'commission_reversal' => $canRefund || $canLatePay
+                ? ShopCommissionReversalService::ofOrder(intval($row['id'])) : null,
         ]);
+    }
+
+    /**
+     * 迟到支付待对账列表：订单关闭/退款后仍到账的成功支付，资金已到账但未发货。
+     * @NodeAnotation(title="迟到支付对账")
+     */
+    public function latepay()
+    {
+        if (!request()->isPost()) {
+            $this->fail('请求方法不受支持');
+        }
+        $param = input('post.');
+        $search = $param['search'] ?? [];
+        if (!is_array($search)) {
+            $this->fail('筛选条件格式错误');
+        }
+        $where = [];
+        if (!empty($search['trade_no'])) {
+            $where[] = ['trade_no', 'like', '%' . trim((string)$search['trade_no']) . '%'];
+        }
+        if (!empty($search['pay_trade_no'])) {
+            $where[] = ['pay_trade_no', 'like', '%' . trim((string)$search['pay_trade_no']) . '%'];
+        }
+        if (isset($search['status']) && $search['status'] !== '') {
+            if (!in_array((string)$search['status'], ['0', '1', '2'], true)) {
+                $this->fail('筛选状态不正确');
+            }
+            $where[] = ['status', '=', intval($search['status'])];
+        }
+        if (!empty($search['time'])) {
+            $range = explode(' - ', (string)$search['time'], 2);
+            $start = strtotime($range[0]);
+            $end = strtotime($range[1] ?? '');
+            if ($start === false || $end === false || $end < $start) {
+                $this->fail('请选择有效的到账时间范围');
+            }
+            $where[] = ['notify_time', 'between', [$start, $end]];
+        }
+        $fields = 'id,order_id,trade_no,user_id,origin_status,pay_id,pay_name,order_amount,notify_amount,pay_trade_no,notify_time,status,refund_no,handled_at,note,create_time';
+        $data = (new \app\common\model\ShopOrderLatePay())->buildTableParames($param, $where, '', [], ['field', $fields]);
+        $this->ok(['items' => $data['data'], 'total' => $data['count']]);
+    }
+
+    /**
+     * 登记迟到支付已在平台原路退款（金额必须等于到账金额）。
+     * @NodeAnotation(title="确认迟到支付已退款")
+     */
+    public function latepayconfirm()
+    {
+        if (!request()->isPost()) {
+            $this->fail('请从迟到支付对账列表操作');
+        }
+        $id = intval(input('post.id'));
+        $adminId = intval(request()->userInfo['id']);
+        try {
+            ShopLatePayService::confirm($id, $adminId, (string)input('post.refund_no/s', ''), (string)input('post.amount/s', ''));
+        } catch (\DomainException $e) {
+            $this->fail($e->getMessage());
+        } catch (\Throwable $e) {
+            trace('迟到支付退款登记失败，记录ID：' . $id . '，' . $e->getMessage(), 'error');
+            $this->fail('登记失败，请刷新后核对当前处理状态');
+        }
+        add_log('迟到支付登记原路退款，记录ID：' . $id);
+        $this->ok(null, '已记录平台退款结果');
+    }
+
+    /**
+     * 核销迟到支付（确属无需退款），必须填写说明。
+     * @NodeAnotation(title="核销迟到支付")
+     */
+    public function latepaywriteoff()
+    {
+        if (!request()->isPost()) {
+            $this->fail('请从迟到支付对账列表操作');
+        }
+        $id = intval(input('post.id'));
+        $adminId = intval(request()->userInfo['id']);
+        try {
+            ShopLatePayService::writeOff($id, $adminId, (string)input('post.note/s', ''));
+        } catch (\DomainException $e) {
+            $this->fail($e->getMessage());
+        } catch (\Throwable $e) {
+            trace('迟到支付核销失败，记录ID：' . $id . '，' . $e->getMessage(), 'error');
+            $this->fail('核销失败，请刷新后核对当前处理状态');
+        }
+        add_log('核销迟到支付，记录ID：' . $id);
+        $this->ok(null, '已核销该笔到账');
+    }
+
+    /**
+     * 佣金冲销记录列表：退款时余额不足导致待追偿的记录在此重试或人工核销。
+     * @NodeAnotation(title="佣金冲销")
+     */
+    public function commissionreversal()
+    {
+        if (!request()->isPost()) {
+            $this->fail('请求方法不受支持');
+        }
+        $param = input('post.');
+        $search = $param['search'] ?? [];
+        if (!is_array($search)) {
+            $this->fail('筛选条件格式错误');
+        }
+        $where = [];
+        if (!empty($search['trade_no'])) {
+            $where[] = ['trade_no', 'like', '%' . trim((string)$search['trade_no']) . '%'];
+        }
+        if (!empty($search['parent_id'])) {
+            $where[] = ['parent_id', '=', intval($search['parent_id'])];
+        }
+        if (isset($search['status']) && $search['status'] !== '') {
+            if (!in_array((string)$search['status'], ['0', '1', '2'], true)) {
+                $this->fail('筛选状态不正确');
+            }
+            $where[] = ['status', '=', intval($search['status'])];
+        }
+        $fields = 'id,order_id,trade_no,buyer_id,parent_id,bill_id,amount,source,status,admin_id,handled_at,note,create_time';
+        $data = (new \app\common\model\ShopCommissionReversal())->buildTableParames($param, $where, '', [], ['field', $fields]);
+        $this->ok(['items' => $data['data'], 'total' => $data['count']]);
+    }
+
+    /**
+     * 重试待追偿的佣金冲销：推广人余额补足后扣回。
+     * @NodeAnotation(title="重试佣金冲销")
+     */
+    public function commissionreversalretry()
+    {
+        if (!request()->isPost()) {
+            $this->fail('请从佣金冲销列表操作');
+        }
+        $id = intval(input('post.id'));
+        $adminId = intval(request()->userInfo['id']);
+        try {
+            $message = ShopCommissionReversalService::retry($id, $adminId);
+        } catch (\DomainException $e) {
+            $this->fail($e->getMessage());
+        } catch (\Throwable $e) {
+            trace('佣金冲销重试失败，记录ID：' . $id . '，' . $e->getMessage(), 'error');
+            $this->fail('冲销失败，请刷新后核对当前处理状态');
+        }
+        add_log('重试佣金冲销，记录ID：' . $id . '，' . $message);
+        $this->ok(null, $message);
+    }
+
+    /**
+     * 人工核销待追偿的佣金冲销记录，必须填写说明。
+     * @NodeAnotation(title="人工核销佣金")
+     */
+    public function commissionreversalwriteoff()
+    {
+        if (!request()->isPost()) {
+            $this->fail('请从佣金冲销列表操作');
+        }
+        $id = intval(input('post.id'));
+        $adminId = intval(request()->userInfo['id']);
+        try {
+            ShopCommissionReversalService::writeOff($id, $adminId, (string)input('post.note/s', ''));
+        } catch (\DomainException $e) {
+            $this->fail($e->getMessage());
+        } catch (\Throwable $e) {
+            trace('佣金冲销人工核销失败，记录ID：' . $id . '，' . $e->getMessage(), 'error');
+            $this->fail('核销失败，请刷新后核对当前处理状态');
+        }
+        add_log('人工核销佣金冲销，记录ID：' . $id);
+        $this->ok(null, '已记录人工核销');
     }
 
     /**
