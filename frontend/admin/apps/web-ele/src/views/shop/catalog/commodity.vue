@@ -393,7 +393,7 @@ onMounted(async () => {
           <el-radio-button :value="0">关闭</el-radio-button>
         </el-radio-group>
         <span class="ml-2 text-xs text-muted-foreground">已开启 {{ enabledCount(field.key) }} / {{ batchTargets.length }}</span>
-        <div v-if="field.key === 'password_status'" class="w-full text-xs leading-5 text-muted-foreground">关闭后新订单仍会自动生成查询密码，不影响已有订单。</div>
+        <div v-if="field.key === 'password_status'" class="w-full text-xs leading-5 text-muted-foreground">开启后买家下单需自设查询密码并凭密码查单；关闭后买家凭联系方式查单，已有订单不受影响。</div>
       </el-form-item>
     </el-form>
     <template #footer>

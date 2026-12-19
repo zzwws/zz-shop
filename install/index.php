@@ -1,6 +1,6 @@
 <?php
 /**
- * ZzAdmin 安装向导（独立入口）
+ * 至尊云店铺 安装向导（独立入口）
  *
  * 未安装时由 public/index.php 直接 require 本文件接管全部路由，因此：
  * 1、页面与 AJAX 都发往当前 URL（window.location.href），不存在独立路由；
@@ -8,110 +8,25 @@
  * 3、AJAX 按 action 分发：env 检测环境 / testDb 测试数据库连接 / install 执行安装。
  */
 
-$title = 'ZzAdmin';
+$title = '至尊云店铺';
 
 use think\facade\Db;
 
 define('DS', DIRECTORY_SEPARATOR);
-// 安装器位于站点根目录的 install/ 下，直接用自身位置反推根目录。
-// 不依赖 $_SERVER['DOCUMENT_ROOT']：面板、子目录或别名部署时它未必指向 public，反推会落到错误目录。
-define('ROOT_PATH', dirname(__DIR__) . DS);
+define('ROOT_PATH', dirname($_SERVER['DOCUMENT_ROOT']) . DS);
 define('INSTALL_PATH', ROOT_PATH . 'install' . DS);
-
-// 环境要求：与 composer.json 的 "php": "^8.1" 保持一致，扩展为框架与常用功能的最小集合
-// fileinfo 不在必检项：上传的 MIME 判定已改为 getimagesize 文件头 + 扩展名映射，不依赖该扩展
-const PHP_MIN = '8.1';
-const EXT_REQUIRED = ['pdo', 'pdo_mysql', 'mbstring', 'ctype', 'json', 'curl', 'date', 'openssl', 'gd', 'zip', 'bcmath', 'session'];// opcache,sourceguardian,ioncube,swoole
-
-/* ==================================================================
-   安装器入口（页面 / env / testDb / install 共用）
-   ------------------------------------------------------------------
-   1、安装锁存在时一律阻断，独立访问 install/index.php 也不能重新安装；
-   2、凭证门已按需求移除：未安装期间向导直接开放，首次部署无需预配置；
-      入口层面的网络隔离（Web 服务器只放行受信来源）由部署方自行决定；
-   3、防误装与防并发仍然保留：安装互斥保证并发安装只有一个进入，
-      安装锁在写盘前二次确认，重装时旧运行时密钥会先失效。
-   ================================================================== */
-
-/**
- * 输出统一的阻断响应并结束请求
- *
- * Ajax 返回 JSON 供向导的 fetch 直接提示；页面请求返回提示页。
- * 目前仅用于"已安装"场景：不给访客展示环境、目录等安装信息。
- *
- * @param string $message 页面提示文案
- * @return void
- */
-function installDeny(string $message): void
-{
-    $ajaxHeader = $_SERVER['HTTP_X_REQUESTED_WITH'] ?? '';
-    $ajax = is_string($ajaxHeader) && strtolower($ajaxHeader) === 'xmlhttprequest';
-
-    http_response_code(403);
-    header('Cache-Control: no-store');
-    header('X-Robots-Tag: noindex, nofollow');
-    header('X-Content-Type-Options: nosniff');
-    header('Referrer-Policy: no-referrer');
-
-    if ($ajax) {
-        header('Content-Type: application/json; charset=utf-8');
-        echo json_encode(['code' => 0, 'msg' => $message], JSON_UNESCAPED_UNICODE);
-        exit;
-    }
-
-    $safeMessage = htmlspecialchars($message, ENT_QUOTES, 'UTF-8');
-    header('Content-Type: text/html; charset=utf-8');
-    echo '<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow">
-<title>安装向导 · ZzAdmin</title>
-<link rel="stylesheet" href="/static/common/css/install.css" media="all">
-</head>
-<body>
-<div class="content">
-<div class="error">' . $safeMessage . '</div>
-<h2>系统已安装完成</h2>
-</div>
-</body>
-</html>';
-    exit;
-}
-
-// 安装锁优先：已安装后安装器彻底关闭，独立访问 install/index.php 也不会再次初始化
-if (is_file(INSTALL_PATH . 'install.lock')) {
-    installDeny('系统已安装完成，安装器已关闭。如需重新安装，请先删除 /install/install.lock。');
-}
 
 require ROOT_PATH . 'vendor/autoload.php';
 require ROOT_PATH . 'vendor/topthink/framework/src/helper.php';
 
-/**
- * 判断当前请求是否来自 HTTPS
- *
- * 只采信 Web 服务器 / FastCGI 注入的 HTTPS 变量（反向代理终止 TLS 时，由运维
- * 在受信边界设置 HTTPS=on 传给 PHP）。不采信客户端可伪造的 X-Forwarded-Proto，
- * 也不以 443 端口推测 TLS 状态：监听 443 不等于本次请求加密。HTTPS 变量为
- * "0"/"off"/"false"/空时均按明文处理。
- *
- * @return bool
- */
-function installIsTrustedHttps(): bool
-{
-    $https = $_SERVER['HTTPS'] ?? '';
-    if (!is_string($https)) {
-        return false;
-    }
-    return !in_array(strtolower(trim($https)), ['', '0', 'off', 'false', 'no'], true);
-}
+// 环境要求：与 composer.json 的 "php": "^8.1" 保持一致，扩展为框架与常用功能的最小集合
+const PHP_MIN = '8.1';
+// 必选扩展：缺少任一即阻断安装；redis 移入本数组即变为必选
+const EXT_REQUIRED = ['pdo', 'pdo_mysql', 'mbstring', 'ctype', 'json', 'curl', 'date', 'openssl', 'gd', 'zip', 'bcmath', 'session'];
+// 可选扩展：只做状态提示不阻断安装，加入 EXT_REQUIRED 后自动转为必选
+const EXT_OPTIONAL = ['redis'];
 
-// 仅用于生成后台跳转地址与写入站点 URL：
-// 有 Web 服务器注入的 HTTPS 状态时以它为准，否则按 443 端口兜底
-// TODO: HTTP_HOST 仍来自客户端请求头，写入 system_config.url 前应改为由运维在 .env 配置站点域名
-$currentScheme = installIsTrustedHttps() || (($_SERVER['SERVER_PORT'] ?? '') == 443) ? 'https' : 'http';
-$currentHost   = $currentScheme . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . '/';
+$currentHost = ($_SERVER['SERVER_PORT'] == 443 ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . '/';
 
 /**
  * 判断是否为 Ajax 请求（前端 fetch 统一带 X-Requested-With 头）
@@ -126,6 +41,9 @@ function isAjax()
 /**
  * 检查目录/文件是否可写（Windows 开发环境直接视为可写）
  *
+ * 目录尚未创建（如首次安装前的 runtime/）不算不可写：框架运行时会自动创建，
+ * 能否创建只取决于最近的已存在上级目录是否可写，这里统一向上查找避免误报。
+ *
  * @param string $file 目录或文件路径
  * @return bool
  */
@@ -134,14 +52,15 @@ function isReadWrite($file)
     if (DIRECTORY_SEPARATOR == '\\') {
         return true;
     }
-    if (DIRECTORY_SEPARATOR == '/' && @ini_get("safe_mode") === false) {
-        return is_writable($file);
+    $target = rtrim($file, '/\\');
+    while ($target !== '' && !file_exists($target)) {
+        $parent = dirname($target);
+        if ($parent === $target) {
+            return false;
+        }
+        $target = $parent;
     }
-    if (!is_file($file) || ($fp = @fopen($file, "r+")) === false) {
-        return false;
-    }
-    fclose($fp);
-    return true;
+    return is_writable($target);
 }
 
 /**
@@ -165,9 +84,11 @@ function checkPhpVersion($version)
  */
 function envFacts()
 {
-    // redis 为可选扩展（仅缓存驱动选 redis 时才需要），单独保留状态供前端提示
-    $ext = ['redis' => extension_loaded('redis')];
-    foreach (EXT_REQUIRED as $item) {
+    // 可选扩展只做状态提示（如 redis 仅缓存驱动选 redis 时需要）；
+    // 把名字加进 EXT_REQUIRED 后就从可选名单里剔除，前端据此自动切换为"必选"文案与阻断逻辑
+    $extOptional = array_values(array_diff(EXT_OPTIONAL, EXT_REQUIRED));
+    $ext = [];
+    foreach (array_merge(EXT_REQUIRED, $extOptional) as $item) {
         $ext[$item] = extension_loaded($item);
     }
     // 必检目录：config/runtime/public 供框架运行，install/ 写安装锁，根目录写 .env
@@ -197,7 +118,9 @@ function envFacts()
 
     return [
         'php'        => ['version' => phpversion(), 'min' => PHP_MIN, 'ok' => $phpOk],
+        'site_root'  => rtrim(str_replace('\\', '/', ROOT_PATH), '/'),
         'ext'        => $ext,
+        'ext_optional'=> $extOptional,
         'writable'   => $writable,
         'missing'    => $missing,
         'unwritable' => $unwritable,
@@ -225,7 +148,7 @@ function jsonOut(array $data)
 /**
  * 校验安装表单参数
  *
- * 数据库名与前缀会拼进 SQL，后台地址用于目录名，均按白名单严格限制；
+ * 数据库名与前缀会拼进 SQL、后台地址与账号密码写入 .env，均按白名单严格限制；
  * $section 为 db 时只校验数据库与缓存（测试连接用），all 时包含管理员字段（执行安装用）。
  *
  * @param array  $post    表单数据
@@ -272,7 +195,7 @@ function validateParams(array $post, string $section): array
         // 统一小写，避免大小写不敏感文件系统产生目录及入口歧义。
         if (!preg_match('/^[a-z0-9]{2,32}$/', $post['admin_url'] ?? '')) {
             $errors['admin_url'] = '后台地址只能包含小写字母或数字，长度 2-32';
-        } elseif (in_array($post['admin_url'], ['adminapi', 'install', 'static', 'api', 'index'], true)) {
+        } elseif (in_array($post['admin_url'], ['adminapi', 'install', 'static'], true)) {
             $errors['admin_url'] = '后台地址与系统入口冲突，请更换地址';
         }
         if (strlen($post['username'] ?? '') < 4) {
@@ -377,72 +300,6 @@ function checkAdminDirectory(string $adminUrl): string
 }
 
 /**
- * 取得安装互斥锁，必须在写库、删表、改名、写文件等副作用之前调用
- *
- * 用 runtime 下的独立互斥文件加 flock 排他锁：不占用 install.lock（安装锁代表
- * 安装已完成，会影响 envFacts 的安装状态判断），进程��束或异常中断时锁随句柄
- * 自动释放，不会留下需要人工清理的"僵尸锁"；runtime 在安装成功收尾时才清空，
- * 且清空发生在互斥锁持有期间，另一个并发安装进程必须先通过取锁前的
- * install.lock 二次确认或取锁失败被拒，不会与此清理并发执行。
- *
- * @return resource|false 成功返回文件句柄，已被占用或无法创建返回 false
- */
-function acquireInstallLock()
-{
-    $runtime = ROOT_PATH . 'runtime' . DS;
-    if (!is_dir($runtime) && !@mkdir($runtime, 0755, true) && !is_dir($runtime)) {
-        return false;
-    }
-    // 'c' 模式：文件不存在则创建，存在则保留内容并从头打开，不会清空并发方的锁
-    $handle = @fopen($runtime . 'install.mutex', 'c');
-    if ($handle === false) {
-        return false;
-    }
-    // 非阻塞独占：拿不到说明另一个安装请求正在执行，直接拒绝而不是排队等待
-    if (!@flock($handle, LOCK_EX | LOCK_NB)) {
-        fclose($handle);
-        return false;
-    }
-    return $handle;
-}
-
-/**
- * 释放安装互斥锁
- *
- * @param resource|false $handle 锁句柄
- * @return void
- */
-function releaseInstallLock($handle): void
-{
-    if (is_resource($handle)) {
-        @flock($handle, LOCK_UN);
-        fclose($handle);
-    }
-}
-
-/**
- * 使旧运行时密钥失效，必须在安装锁写盘之前、任何副作用之后调用
- *
- * 只处理运行时自动生成的三枚新密钥（config/security/ 下的 JWT 签名密钥与登录
- * 传输 RSA 密钥对，见 TokenService / RsaService）：重装后旧密钥必须失效，缺失时
- * 运行时会自动重新生成。config/rsa/*.pem、config/salt.php 等历史文件留给运维
- * 人工处置，安装器不代删。
- *
- * @return string 删除失败的文件清单，空串表示全部失效
- */
-function invalidateRuntimeKeys(): string
-{
-    $failed = [];
-    foreach (['jwt.key', 'rsa_login_private.pem', 'rsa_login_public.pem'] as $keyFile) {
-        $path = ROOT_PATH . 'config' . DS . 'security' . DS . $keyFile;
-        if (is_file($path) && !@unlink($path)) {
-            $failed[] = 'config/security/' . $keyFile;
-        }
-    }
-    return implode('、', $failed);
-}
-
-/**
  * 执行安装（action=install）
  *
  * 校验通过后：清空同名前缀表（覆盖时）→ 导入 install.sql → 初始化管理员 →
@@ -460,20 +317,6 @@ function installAction(array $post)
     $errors = validateParams($post, 'all');
     if (!empty($errors)) {
         jsonOut(['code' => 0, 'msg' => array_values($errors)[0]]);
-    }
-
-    // 互斥必须在任何副作用之前取得：并发请求只有一个能真正初始化，
-    // 避免两个安装流程同时删表、导入 SQL、改名后台目录而互相破坏。
-    $lockHandle = acquireInstallLock();
-    if ($lockHandle === false) {
-        jsonOut(['code' => 0, 'msg' => '另一个安装请求正在执行，请稍后刷新页面确认安装状态，不要重复提交']);
-    }
-    // 安装流程各分支都以 jsonOut 直接结束请求，用 shutdown 回调统一释放互斥锁
-    register_shutdown_function('releaseInstallLock', $lockHandle);
-
-    // 取锁后二次确认安装锁：前一个流程可能在"检查安装锁"与"取互斥锁"之间刚好完成
-    if (is_file(INSTALL_PATH . 'install.lock')) {
-        jsonOut(['code' => 0, 'msg' => '已安装系统，如需重新安装请删除文件：/install/install.lock']);
     }
 
     $cover         = !empty($post['cover']) && $post['cover'] == 1;
@@ -541,14 +384,6 @@ function installAction(array $post)
         jsonOut(['code' => 0, 'msg' => $directoryError]);
     }
 
-    // 使旧运行时密钥失效：放在 checkAdminDirectory 成功之后、任何数据库/部署副作用
-    // 之前（覆盖删表、导入 SQL、改后台目录、写 .env 与安装锁），此时尚未改动任何
-    // 数据与部署文件，失败可以直接报告给用户修正，重试不会留下半初始化环境
-    $keyFailure = invalidateRuntimeKeys();
-    if ($keyFailure !== '') {
-        jsonOut(['code' => 0, 'msg' => '旧运行时密钥删除失败，请检查文件权限后重试：' . $keyFailure]);
-    }
-
     // 覆盖安装：删除同前缀数据表（口径与测试连接的统计一致）
     if ($cover) {
         $sql    = '';
@@ -578,12 +413,10 @@ function installAction(array $post)
         jsonOut(['code' => 0, 'msg' => '系统安装失败：' . $install]);
     }
 
-    // 运行时缓存清理：持互斥锁完成，清完再释放（互斥文件就在 runtime 内，先删会让
-    // 并发请求新建一把锁）。安装锁已在 install() 内写盘，二次确认（取锁后检查
-    // install.lock）已保证不会有第二个安装进程并发进入；新后台首次登录时框架按需
-    // 重建缓存，无需为保留缓存而跳过清理。
+    // 清空缓存文件与旧密钥（运行时自动重新生成）
     do_rmdir(ROOT_PATH . 'runtime', false);
-    releaseInstallLock($lockHandle);
+    is_file(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_private.pem') && unlink(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_private.pem');
+    is_file(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_public.pem') && unlink(ROOT_PATH . 'config' . DS . 'rsa' . DS . 'rsa_public.pem');
 
     global $currentHost;
     jsonOut([
@@ -784,7 +617,6 @@ function getDatabaseConfig($data)
     foreach (['hostname', 'username', 'password', 'hostport', 'cachePassword'] as $key) {
         $data[$key] = $sanitizeLine($data[$key] ?? '');
     }
-    // 默认后台保留历史别名，自定义目录与前端请求的同名别名保持一致。
     $adminApi = $data['adminUrl'] === 'admin' ? 'adminapi' : $data['adminUrl'];
     $config = <<<EOT
 APP_DEBUG = false
@@ -806,14 +638,11 @@ PREFIX = {$data['prefix']}
 [ZZ]
 # 后台登录验证码开关
 CAPTCHA = true
-
 # 单点登录开关（同一账号仅一处登录，默认开启）
 SINGLE_LOGIN = true
-
 # 登录滑动续期（访问一次自动重签续期）
 RENEW_EXPIRES_DAYS = 7
-
-# 默认后台使用 adminapi，自定义后台目录使用同名 API 别名
+# 后台管理员地址后缀名称
 ADMIN_API = {$adminApi}
 
 [CACHE]
@@ -1103,7 +932,8 @@ function do_rmdir($dirname, $self = true)
         var issues = envIssues(e);
         var ok = !!e.install;
         var locked = !!e.locked;
-        var extKeys = Object.keys(e.ext || {}).filter(function (k) { return k !== 'redis'; });
+        var extOpt = e.ext_optional || ['redis'];
+        var extKeys = Object.keys(e.ext || {}).filter(function (k) { return extOpt.indexOf(k) < 0; });
         var fsKeys = Object.keys(e.writable || {});
         var php = e.php || {};
 
@@ -1131,11 +961,13 @@ function do_rmdir($dirname, $self = true)
                     '<div class="sub">当前 ' + esc(php.version || '?') + '，需要 ' + esc(php.min) + ' 或更高</div></div>' +
                     pill(php.ok, '已就绪', '版本过低') +
                 '</div>' +
-                '<div class="row"><span class="ico"><span class="mi material-icons-outlined">bolt</span></span>' +
-                    '<div class="grow"><div class="name">Redis 扩展</div>' +
-                    '<div class="sub">可选，未安装时请使用 file 缓存驱动</div></div>' +
-                    pill(e.ext && e.ext.redis, '已安装', '', '可选，未安装') +
-                '</div>' +
+                (extOpt.indexOf('redis') >= 0
+                    ? '<div class="row"><span class="ico"><span class="mi material-icons-outlined">bolt</span></span>' +
+                        '<div class="grow"><div class="name">Redis 扩展</div>' +
+                        '<div class="sub">可选，未安装时请使用 file 缓存驱动</div></div>' +
+                        pill(e.ext && e.ext.redis, '已安装', '', '可选，未安装') +
+                    '</div>'
+                    : '') +
             '</div></div>' +
 
             '<div class="card"><div class="card-h"><h3>PHP 扩展</h3><span class="help">' +
@@ -1189,16 +1021,26 @@ function do_rmdir($dirname, $self = true)
             };
             var apt = 'apt install ' + missing.map(function (m) { return map(m, true); }).filter(function (v, i, a) { return a.indexOf(v) === i; }).join(' ');
             var yum = 'yum install ' + missing.map(function (m) { return map(m, false); }).filter(function (v, i, a) { return a.indexOf(v) === i; }).join(' ');
+            // fileinfo 无法用 docker-php-ext-install 安装（编译内置），Docker 命令中剔除
+            var dkExts = missing.filter(function (m) { return m !== 'fileinfo'; });
             items.push('<div class="fix-item"><b>缺少扩展：' + esc(missing.join(', ')) + '</b>' +
                 '<p>宝塔 / aaPanel：软件商店 → 对应 PHP 版本 → 设置 → 安装扩展，勾选后安装。</p>' +
-                cmd('命令行', apt) + cmd('', yum) + cmd('Docker', 'docker-php-ext-install ' + missing.join(' ')) +
+                cmd('命令行', apt) + cmd('', yum) + (dkExts.length ? cmd('Docker', 'docker-php-ext-install ' + dkExts.join(' ')) : '') +
                 '<p>安装完成后重启 PHP 即可生效。</p></div>');
         }
         var unw = e.unwritable || [];
         if (unw.length) {
+            // 逐条给出"完整绝对路径"命令，直接复制执行即可，避免用户自己拼 /path/to/site
+            var root = (e.site_root || '/path/to/site').replace(/\/+$/, '');
+            var fullPath = function (d) { return d === '.' ? root : root + '/' + d; };
+            var cmds = unw.map(function (d) {
+                var p = fullPath(d);
+                // 目录可能尚未创建（如首次安装前的 runtime/），先 mkdir -p 再改归属与权限
+                return cmd('', 'mkdir -p ' + p + ' && chown -R www:www ' + p + ' && chmod -R 755 ' + p);
+            }).join('');
             items.push('<div class="fix-item"><b>以下目录不可写：' + esc(unw.map(function (d) { return d === '.' ? './' : d + '/'; }).join(', ')) + '</b>' +
-                '<p>把站点目录的所有者改成运行 PHP 的用户（宝塔通常是 www）：</p>' +
-                cmd('', 'chown -R www:www /path/to/site && chmod -R 755 /path/to/site') + '</div>');
+                '<p>把对应目录的所有者改成运行 PHP 的用户（宝塔通常是 www），命令已带上本站完整路径：</p>' +
+                cmds + '</div>');
         }
         if (!items.length) return '';
         return '<div class="card fix"><div class="card-h"><h3>如何修复</h3></div><div class="fix-body">' + items.join('') + '</div></div>';
@@ -1322,7 +1164,7 @@ function do_rmdir($dirname, $self = true)
         cache_select: function (v) { return (/^\d{1,2}$/.test(v) && +v >= 0 && +v <= 15) ? '' : 'redis 数据库取值 0-15'; },
         admin_url: function (v) {
             if (!/^[a-z0-9]{2,32}$/.test(v)) return '后台地址只能包含小写字母或数字，长度 2-32';
-            return ['adminapi', 'install', 'static', 'api', 'index'].indexOf(v) < 0 ? '' : '后台地址与系统入口冲突，请更换地址';
+            return ['adminapi', 'install', 'static'].indexOf(v) < 0 ? '' : '后台地址与系统入口冲突，请更换地址';
         },
         username: function (v) { return v.length >= 4 ? '' : '管理员账号不能小于 4 位数'; },
         password: function (v) { return v.length >= 5 ? '' : '管理员密码不能小于 5 位数'; },
@@ -1507,8 +1349,8 @@ function do_rmdir($dirname, $self = true)
             '<h1>设置后台与管理员账号</h1>' +
             '<p class="lead">后台地址是登录入口的一部分，为了安全不建议使用 admin。管理员账号之后可以在后台修改。</p>' +
             '<form class="form" id="admin-form" autocomplete="off" novalidate>' +
-                field({name: 'admin_url', label: '后台地址', value: f.admin_url, help: '只能包含小写字母或数字，长度 2-32；默认 admin 使用 adminapi，自定义目录使用同名 API 地址',
-                    extra: '<div class="help">后台登录地址：<b id="admin-name">' + esc(BOOT.host) + esc(f.admin_url) + '/</b></div>'}) +
+                field({name: 'admin_url', label: '后台地址', value: f.admin_url, help: '只能包含小写字母或数字，长度 2-32；安装时将重命名后台目录',
+                    extra: '<div class="help">后台入口：<b id="admin-name">' + esc(BOOT.host) + esc(f.admin_url) + '/</b></div>'}) +
                 field({name: 'username', label: '管理员账号', value: f.username, span: 'c3', help: '至少 4 位'}) +
                 field({name: 'password', label: '管理员密码', value: f.password, password: true, span: 'c3', autocomplete: 'new-password', help: '至少 5 位，建议混合字母、数字和符号',
                     extra: '<div class="meter" id="meter" data-level="0"><i></i><i></i><i></i><i></i></div><div class="meter-txt"><span id="meter-txt"></span><span class="caps hidden" id="caps"><span class="mi material-icons-outlined">keyboard_capslock</span>大写锁定已开启</span></div>'}) +
@@ -1634,20 +1476,13 @@ function do_rmdir($dirname, $self = true)
         var html = '' +
             '<span class="eyebrow">全部完成</span>' +
             '<h1>安装成功</h1>' +
-            '<p class="lead">ZzAdmin 已经准备就绪，用刚设置的管理员账号登录后台开始配置吧。</p>' +
+            '<p class="lead">安装完成，请使用刚设置的管理员账号登录。</p>' +
             '<div class="card"><dl class="kv">' +
-                '<dt>后台地址</dt><dd><code>' + esc(adminUrl) + '</code> <button type="button" class="tail" data-copy="' + esc(adminUrl) + '" title="复制" style="position:static;vertical-align:middle"><span class="mi material-icons-outlined">content_copy</span></button></dd>' +
+                '<dt>后台入口</dt><dd><a href="' + esc(adminUrl) + '">' + esc(adminUrl) + '</a> <button type="button" class="tail" data-copy="' + esc(adminUrl) + '" title="复制" style="position:static;vertical-align:middle"><span class="mi material-icons-outlined">content_copy</span></button></dd>' +
                 '<dt>管理员账号</dt><dd>' + esc(state.form.username) + '</dd>' +
             '</dl></div>' +
-            '<p class="help" style="margin:14px 0 0">安装锁已生成。如需重新安装，删除 <code>install/install.lock</code> 后刷新本页。</p>' +
-            '<div class="actions">' +
-                '<span class="spacer"></span>' +
-                '<a class="btn btn-primary" href="' + esc(adminUrl) + '" id="go-admin"><span class="mi material-icons-outlined">admin_panel_settings</span><span>进入后台</span></a>' +
-            '</div>';
-        swap(html, function (view) {
-            bindCopy(view);
-            view.querySelector('#go-admin').focus({preventScroll: true});
-        });
+            '<p class="help" style="margin:14px 0 0">安装锁已生成。如需重新安装，删除 <code>install/install.lock</code> 后刷新本页。</p>';
+        swap(html, bindCopy);
     }
 
     /* ================================================================

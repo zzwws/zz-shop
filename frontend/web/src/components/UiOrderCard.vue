@@ -13,6 +13,9 @@
             <div class="order-row">
                 <span class="muted">实付金额</span><span class="price">¥{{ util.money(order.pay_amount) }}</span>
             </div>
+            <div v-if="order.pay_name" class="order-row">
+                <span class="muted">支付方式</span><span>{{ order.pay_name }}</span>
+            </div>
             <div v-if="Number(order.coupon_money) > 0" class="order-row">
                 <span class="muted">优惠抵扣</span><span>-¥{{ util.money(order.coupon_money) }}</span>
             </div>
@@ -100,19 +103,19 @@ export default {
                 this.detailLoading = false;
             }
         },
-        /** 继续支付时仍按原订单的会员归属或游客查询凭证校验。 */
+        /** 继续支付时仍按原订单的会员归属或游客查单凭证校验。 */
         continuePay: async function () {
-            var query = { trade_no: this.order.trade_no };
-            if (!this.store.user) {
-                query.password = this.order.__password || '';
-            }
+            const { trade_no, __identify = trade_no, __password = '' } = this.order;
+            // 联系方式查单时补上本卡片订单号，同一联系方式有多笔订单也只续付当前这一笔。
+            const sameIdentify = __identify === trade_no;
+            const query = { identify: __identify, password: __password, trade_no: sameIdentify ? '' : trade_no };
             try {
                 var res = await ShopAPI.post('order/pay', query);
                 if (res.pay.type === 'url') {
                     location.href = res.pay.url;
                 } else {
                     ShopUtil.toast('支付成功', 'success');
-                    this.$emit('paid', res.order);
+                    this.$emit('paid', { ...res.order, __identify, __password });
                 }
             } catch (e) {
                 if (!e.apiError) {

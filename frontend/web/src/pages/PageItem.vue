@@ -564,7 +564,10 @@ export default {
                     ...(this.needsCaptcha ? { captcha_token: this.captchaToken, captcha: this.captchaCode } : {}),
                 });
                 // 记住游客订单（订单号+查询密码），重复查看无需重输
-                ShopUtil.rememberGuestOrder(res.order.trade_no, res.query_password || '');
+                if (!this.store.user) {
+                    // 自设查询密码的订单保存密码，其余订单凭订单号即可回看
+                    ShopUtil.rememberGuestOrder(res.order.trade_no, res.query_password || '');
+                }
                 if (res.pay.type === 'url') {
                     location.href = res.pay.url;
                     return;

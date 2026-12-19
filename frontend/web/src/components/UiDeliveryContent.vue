@@ -56,13 +56,16 @@ export default {
         },
     },
     methods: {
-        /** 下载按单号和已售卡号重新鉴权，游客查单的密码只放 POST 请求体。 */
+        /** 下载按单号和已售卡号重新鉴权，游客查单凭证只放 POST 请求体。 */
         async downloadFile() {
             if (this.downloading) return;
             this.downloading = true;
             const { file, delivery } = this;
             try {
                 const blob = await ShopAPI.download('order/file', {
+                    // 会员详情用订单号；游客查单复用当时通过校验的输入（订单号或联系方式）
+                    identify: delivery.__identify || delivery.trade_no,
+                    // 联系方式可能对应多笔订单，补上本交付所属订单号定位到具体这一笔
                     trade_no: delivery.trade_no,
                     card_id: file.id,
                     password: delivery.__password || '',

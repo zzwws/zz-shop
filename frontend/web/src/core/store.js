@@ -146,15 +146,19 @@ export function inviteCode() {
 }
 
 /**
- * 游客订单记忆（sessionStorage）：下单成功后保存 trade_no+密码，重复查看无需重输
- * @param {string} tradeNo
- * @param {string} password 查询密码
+ * 游客订单记忆（sessionStorage）：下单成功后保存订单号与查询密码，重复查看无需重输
+ * 联系方式查单的订单没有密码，凭订单号即可回看。
+ * @param {string} tradeNo 订单号
+ * @param {string} password 查询密码（未开启自设密码的订单为空）
  */
 export function rememberGuestOrder(tradeNo, password) {
     try {
         const list = JSON.parse(sessionStorage.getItem('zz_shop_orders') || '[]');
-        list.unshift({ trade_no: tradeNo, password, t: Date.now() });
-        sessionStorage.setItem('zz_shop_orders', JSON.stringify(list.slice(0, 10)));
+        const item = { trade_no: tradeNo, password, t: Date.now() };
+        // 同一订单重复记录时用最新凭证（先查后付可能各记一次）
+        const rest = list.filter((row) => row && row.trade_no !== tradeNo);
+        rest.unshift(item);
+        sessionStorage.setItem('zz_shop_orders', JSON.stringify(rest.slice(0, 10)));
     } catch (e) {
         /* 忽略 */
     }

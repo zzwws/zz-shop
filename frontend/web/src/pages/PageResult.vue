@@ -44,7 +44,7 @@ export default {
         statusView: function () {
             const status = Number(this.order && this.order.status);
             if (status === 1 || status === 2) {
-                return { title: '支付成功', desc: '请保存好订单号与查询密码，凭此查询卡密' };
+                return { title: '支付成功', desc: '请保存好订单号，查询时凭联系方式或查询密码查看卡密' };
             }
             if (status === 3) {
                 return { title: '订单已关闭', desc: '订单已关闭，如需购买请重新下单' };
@@ -55,7 +55,7 @@ export default {
             if (status === 5) {
                 return { title: '订单已退款', desc: '该订单已完成退款，卡密不再提供' };
             }
-            return { title: '订单已提交', desc: '订单尚未完成支付，可继续支付或凭订单号与查询密码查询' };
+            return { title: '订单已提交', desc: '订单尚未完成支付，可继续支付，或到订单查询页查看' };
         },
         /** 结果页主标题。 */
         tipTitle: function () {
@@ -96,32 +96,36 @@ export default {
                 this.emptyTip = '缺少订单号';
                 return;
             }
+            // 支付回跳只从本机记忆读查询密码，不从 URL 读取；订单号本身即可定位订单。
+            const remembered = ShopUtil.findGuestOrder(tradeNo);
+            const password = remembered?.password || '';
             try {
                 if (this.store.user) {
-                    // 会员直接按归属查单
-                    this.order = await ShopAPI.post('order/detail', { trade_no: tradeNo });
-                } else {
-                    // 游客查询密码只取本机记忆（下单时保存），不接受 URL 中的密码参数，
-                    // 避免查询密码经支付回跳链接进入浏览器历史与服务器访问日志。
-                    const remembered = ShopUtil.findGuestOrder(tradeNo);
-                    const password = remembered ? remembered.password : '';
-                    if (!password) {
-                        this.loading = false;
-                        this.emptyTip = '请到订单查询页凭订单号与密码查看';
-                        ShopUtil.toast('请到订单查询页凭订单号与密码查看', 'info');
+                    try {
+                        this.order = await ShopAPI.post('order/detail', { trade_no: tradeNo });
                         return;
+                    } catch (e) {
+                        // 游客下单后登录，仍可按订单号（必要时补密码）取回该游客订单。
+                        if (e.code !== -1) throw e;
                     }
-                    this.order = await ShopAPI.post('order/query', { trade_no: tradeNo, password: password });
-                    this.order.__password = password;
                 }
+                const order = await ShopAPI.post('order/query', { identify: tradeNo, password });
+                this.order = { ...order, __identify: tradeNo, __password: password };
             } catch (e) {
+                // 自设密码的订单缺少密码：引导到查单页补填，不当作订单不存在。
+                if (e.code === 428) {
+                    this.emptyTip = '请到订单查询页填写该订单的查询密码';
+                    return;
+                }
                 if (e.apiError) {
                     this.emptyTip = e.message || '订单不存在或未支付';
                     ShopUtil.toast(e.message, 'error');
                 }
+            } finally {
+                this.loading = false;
             }
-            this.loading = false;
         },
+        /** 支付完成后替换为最新订单。 */
         onPaid: function (order) {
             this.order = order;
         },

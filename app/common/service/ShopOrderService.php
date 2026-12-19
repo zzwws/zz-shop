@@ -36,6 +36,13 @@ class ShopOrderService
     /** 报价过期使用独立业务码，前台刷新报价后由买家重新确认。 */
     const QUOTE_CHANGED = 409;
 
+    /** 游客查单凭证快照（下单时取自商品 password_status）：0联系方式，1查询密码 */
+    const QUERY_BY_CONTACT = 0;
+    const QUERY_BY_PASSWORD = 1;
+
+    /** 查单已定位到订单但缺少查询密码：前端据此显示密码框后重试（与下单验证码同码，按接口区分）。 */
+    const QUERY_NEED_PASSWORD = 428;
+
     private const PRICE_FIELDS = 'id,status,category_id,price,user_price,seckill_status,seckill_start_time,seckill_end_time,seckill_price,'
         . 'level_price,level_disable,wholesale,only_user,purchase_count,minimum,maximum,delivery_way,stock,coupon,draft_status,draft_premium';
 
@@ -361,23 +368,12 @@ class ShopOrderService
     {
         // 游客购买总开关与商品级强制登录（商品先做一次无锁预读，事务内还会锁行复核）
         $commodityId = intval($input['commodity_id'] ?? 0);
-        $commodityPre = ShopCommodity::field('id,status,category_id,only_user,purchase_count,minimum,maximum,contact_type,password_status')->find($commodityId);
+        $commodityPre = ShopCommodity::field('id,status,category_id,only_user,purchase_count,minimum,maximum')->find($commodityId);
         $num = intval($input['num'] ?? 1);
         self::assertOrderQuantity($commodityPre ? $commodityPre->toArray() : [], $user, $num);
 
-        // 联系方式按商品要求的类型校验（订单号找回全靠它，必须真实可联系）
-        $contact = trim((string)($input['contact'] ?? ''));
-        self::assertContact($contact, intval($commodityPre['contact_type']));
-
-        // 查询密码：商品开启自定义时买家必填，否则系统生成（游客凭订单号+密码查卡密，缺一不可）
-        if (intval($commodityPre['password_status']) === 1) {
-            $queryPassword = trim((string)($input['password'] ?? ''));
-            if (strlen($queryPassword) < 6 || strlen($queryPassword) > 20) {
-                throw new \DomainException('订单查询密码长度为6-20位');
-            }
-        } else {
-            $queryPassword = substr(str_replace(['+', '/'], '', base64_encode(random_bytes(9))), 0, 8);
-        }
+        $contact = is_string($input['contact'] ?? null) ? trim($input['contact']) : '';
+        $queryPassword = is_string($input['password'] ?? null) ? trim($input['password']) : '';
 
         $purchaseFormSupported = ShopPurchaseFields::supported();
         if (!$purchaseFormSupported && (!empty($input['purchase_data']) || (!empty($input['purchase_version']) && $input['purchase_version'] !== ShopPurchaseFields::version([])))) {
@@ -388,11 +384,13 @@ class ShopOrderService
         if ($requestNo === '') {
             $requestNo = ShopService::tradeNo();
         } else {
-            $exists = ShopOrder::field('id,user_id,contact,query_password,status,pay_id,card_num,commodity_id,sku_id,card_id,pay_amount,trade_no,commodity_name,commodity_cover,sku_name,unit_price,amount,coupon_money,pay_name,pay_cost,create_time,pay_time,delivery_time'
+            $exists = ShopOrder::field('id,user_id,contact,query_password,query_mode,status,pay_id,card_num,commodity_id,sku_id,card_id,pay_amount,trade_no,commodity_name,commodity_cover,sku_name,unit_price,amount,coupon_money,pay_name,pay_cost,create_time,pay_time,delivery_time'
                 . ($purchaseFormSupported ? ',purchase_data' : ''))->where('request_no', $requestNo)->find();
             if ($exists) {
-                if (intval($exists['user_id']) !== intval($user['id'] ?? 0) || (string)$exists['contact'] !== mb_substr($contact, 0, 64)
-                    || (intval($commodityPre['password_status']) === 1 && !hash_equals((string)$exists['query_password'], $queryPassword))) {
+                // 重试认原订单的快照，不能因商品关闭密码而返回原订单的密码。
+                if (intval($exists['user_id']) !== intval($user['id'] ?? 0) || (string)$exists['contact'] !== $contact
+                    || ((int)$exists['query_mode'] !== self::QUERY_BY_CONTACT
+                        && ($queryPassword === '' || !hash_equals((string)$exists['query_password'], $queryPassword)))) {
                     throw new \DomainException('该请求已提交过订单');
                 }
                 if (intval($exists['status']) !== self::STATUS_UNPAID) {
@@ -413,10 +411,15 @@ class ShopOrderService
         Db::startTrans();
         try {
             // 商品行锁后复核：防止"询价后商品被改价/下架/库存被抢"
-            $commodity = ShopCommodity::field(self::PRICE_FIELDS . ',name,cover' . ($purchaseFormSupported ? ',purchase_fields' : ''))->lock(true)->find($commodityId);
+            $commodity = ShopCommodity::field(self::PRICE_FIELDS . ',name,cover,contact_type,password_status' . ($purchaseFormSupported ? ',purchase_fields' : ''))->lock(true)->find($commodityId);
             $commodityArr = $commodity ? $commodity->toArray() : [];
             // 分类与商品分别维护；建单时锁内复核，停用不会改变已创建订单的支付和交付。
             self::assertOrderQuantity($commodityArr, $user, $num, true);
+            self::assertContact($contact, (int)$commodityArr['contact_type']);
+            $queryMode = (int)$commodityArr['password_status'] === 1 ? self::QUERY_BY_PASSWORD : self::QUERY_BY_CONTACT;
+            if ($queryMode === self::QUERY_BY_PASSWORD && (strlen($queryPassword) < 6 || strlen($queryPassword) > 20)) {
+                throw new \DomainException('订单查询密码长度为6-20位');
+            }
             $purchaseData = $purchaseFormSupported
                 ? ShopPurchaseFields::snapshot(ShopPurchaseFields::decode($commodityArr['purchase_fields']), $input['purchase_data'] ?? null, $input['purchase_version'] ?? null)
                 : [];
@@ -455,7 +458,9 @@ class ShopOrderService
                 'pay_cost' => ShopService::fenToYuan($amounts['pay_cost']),
                 'pay_amount' => ShopService::fenToYuan($payAmountFen),
                 'status' => self::STATUS_UNPAID,
-                'query_password' => $queryPassword,
+                'query_password' => $queryMode === self::QUERY_BY_PASSWORD ? $queryPassword : '',
+                // 快照锁内读取的商品开关，商品后续修改不影响已有订单。
+                'query_mode' => $queryMode,
                 'contact' => mb_substr($contact, 0, 64),
                 'ip' => get_real_ip(true),
                 'device' => self::deviceType(),
@@ -924,26 +929,30 @@ class ShopOrderService
     private const CREDENTIAL_SCOPE = 'order';
 
     /**
-     * 游客/会员凭订单号+查询密码取订单（卡密查看凭证，缺一不可）
-     * 查询/继续支付/文件下载三个入口共用本方法，失败限流因此天然按订单与来源合并计数。
-     * 限流键使用订单号与IP的摘要：缓存键不含凭证原文，日志也不记录凭证内容。
-     * @param string $tradeNo 订单号
-     * @param string $password 查询密码
-     * @return array 脱敏后的订单行，不存在/密码错返回空数组（不区分两种失败，防订单号枚举）
+     * 游客查单：订单号或联系方式定位订单，自设查询密码的订单还须补填密码。
+     * 查询/继续支付/文件下载共用本方法，失败限流按来源与查单输入合并计数。
+     * 限流键只落摘要，缓存与日志都不含凭证原文。
+     * TODO 同一联系方式有多笔订单时定位最近一笔；旧订单可再用订单号单独查询。
+     * TODO 联系方式单独即可定位订单，知道买家邮箱/手机号的人能看到该买家最近一笔卡密，
+     *      如需更严可在此处要求同时校验查询密码（会影响未开启自设密码商品的查单体验，需产品确认）。
+     * 凭证规则：联系方式只定位游客订单；订单号按快照判断——未开启自设密码的订单凭订单号即可（仅游客订单），
+     * 开启自设密码的订单必须匹配密码（会员订单同样只认密码，保持原有“订单号+密码”找回方式）。
+     * @param string $identify 订单号或下单时填写的联系方式
+     * @param string $password 查询密码（自设密码的订单必填）
+     * @param string $tradeNo 联系方式定位后的目标订单号（续付/下载绑定的那一笔），空则取最近一笔
+     * @return array 空数组=查无此单或凭证错误；need_password=已定位但缺查询密码；order=通过校验的订单行
      */
-    public static function queryByPassword(string $tradeNo, string $password): array
+    public static function queryGuest(string $identify, string $password = '', string $tradeNo = ''): array
     {
-        $tradeNo = self::normalizeTradeNo($tradeNo);
+        $identify = trim($identify);
         $password = trim($password);
-        // 订单号超长按无效单号处理：不进数据库查询，也不进入限流计数（避免垃圾输入刷掉正常额度）
-        if ($tradeNo === '' || $password === '' || mb_strlen($password) > 64) {
+        // 订单号与联系方式共用一个输入框，两者都不允许超长输入进入缓存键与 SQL。
+        if ($identify === '' || mb_strlen($identify) > 64 || mb_strlen($password) > 64) {
             return [];
         }
-        $orderKey = self::credentialKey($tradeNo);
+        $orderKey = self::credentialKey('identify:' . mb_strtolower($identify));
         $sourceKey = self::credentialKey(self::CREDENTIAL_SCOPE . ':' . get_real_ip(true));
-        // 原子预占，先来源后订单：已被来源限制的请求不再消耗任意订单的预算
-        // （同键并发尝试各自拿到递增序号，无检查竞态）；限流组件异常时上抛，入口按不可用处理。
-        // reserve 返回本次预所属的窗口标记，release 原子比对后才退回，旧窗口的成功绝不扣减新窗口。
+        // 原子预占，先来源后输入：已被来源限制的请求不再消耗任意订单的预算。
         $sourceToken = ThrottleService::reserve($sourceKey, self::QUERY_FAIL_LIMIT, self::QUERY_FAIL_WINDOW);
         if ($sourceToken === 0) {
             return [];
@@ -952,33 +961,52 @@ class ShopOrderService
         if ($orderToken === 0) {
             return [];
         }
-        // 订单号定长校验通过后再查库：错单号同样计入来源维度失败（防穷举订单号段）。
-        $order = preg_match('/\A[0-9]{18}\z/D', $tradeNo) === 1
-            ? ShopOrder::field('id,trade_no,query_password')->where('trade_no', $tradeNo)->find()
-            : null;
-        if (!$order || !hash_equals((string)$order['query_password'], $password)) {
+        $order = self::locateGuestOrder($identify, $tradeNo);
+        if (!$order) {
             return [];
         }
-        // 密码正确：只退回本次成功尝试占用的额度（带窗口标记），不清空整键——同来源/同订单上的
-        // 其他失败尝试预算不受影响，防止借一次成功把积累的失败额度一并抵销。
+        // 未开启自设密码：订单号/联系方式本身即可定位，但只对游客订单成立，会员订单不得凭此查看。
+        if (intval($order['query_mode']) === self::QUERY_BY_CONTACT) {
+            if (intval($order['user_id']) !== 0) {
+                return [];
+            }
+        } else {
+            // 开启自设密码：必须补填密码；会员订单也沿用“订单号+密码”找回，保持原能力。
+            if ($password === '') {
+                return ['need_password' => true];
+            }
+            if (!hash_equals((string)$order['query_password'], $password)) {
+                return [];
+            }
+        }
+        // 凭证正确：只退回本次成功尝试占用的额度，不清空整键，避免借一次成功抵销积累的失败额度。
         ThrottleService::release($orderKey, $orderToken);
         ThrottleService::release($sourceKey, $sourceToken);
-        return ShopOrder::where('id', intval($order['id']))->find()->toArray();
+        $fields = 'id,user_id,trade_no,commodity_id,commodity_name,commodity_cover,sku_id,sku_name,card_id,card_num,unit_price,amount,'
+            . 'coupon_money,pay_id,pay_name,pay_cost,pay_amount,status,secret,contact,query_mode,create_time,pay_time,delivery_time';
+        $row = ShopOrder::field($fields . (ShopPurchaseFields::supported() ? ',purchase_data' : ''))->find((int)$order['id']);
+        return $row ? ['order' => $row->toArray()] : [];
     }
 
     /**
-     * 规范化订单号输入：去除空白与常见的粘贴杂质，超长输入直接截断为无效值
-     * @param string $tradeNo 原始输入
-     * @return string 规范化后的订单号（无效输入返回空字符串）
+     * 定位订单：18 位数字按订单号查询，其余按联系方式（只匹配游客订单）取目标订单或最近一笔。
+     * 联系方式含个人隐私，绝不允许命中会员订单；订单号命中会员订单时由凭证规则决定是否放行。
+     * @param string $identify 已规范化的订单号或联系方式
+     * @param string $tradeNo 联系方式输入下要定位的具体订单号（续付/下载绑定结果卡片）
+     * @return \app\common\model\ShopOrder|null
      */
-    protected static function normalizeTradeNo(string $tradeNo): string
+    protected static function locateGuestOrder(string $identify, string $tradeNo = '')
     {
-        // 常见粘贴会带零宽字符或全角数字，先去空白再用摘要限长，避免超长串进入缓存键与SQL。
-        $tradeNo = preg_replace('/\s+/u', '', $tradeNo) ?? '';
-        if (mb_strlen($tradeNo) > 32 || $tradeNo === '') {
-            return '';
+        $fields = 'id,user_id,query_password,query_mode,contact';
+        if (preg_match('/\A[0-9]{18}\z/D', $identify) === 1) {
+            return ShopOrder::field($fields)->where('trade_no', $identify)->find();
         }
-        return $tradeNo;
+        $query = ShopOrder::field($fields)->where('contact', $identify)->where('user_id', 0);
+        // 同一联系方式下多笔订单：指定单号时只认该单，避免续付/下载切到其他订单。
+        if (preg_match('/\A[0-9]{18}\z/D', $tradeNo) === 1) {
+            $query->where('trade_no', $tradeNo);
+        }
+        return $query->order('id', 'desc')->find();
     }
 
     /**

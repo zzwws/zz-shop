@@ -675,7 +675,7 @@ CREATE TABLE IF NOT EXISTS `zz_shop_commodity` (
   `delivery_message` varchar(500) DEFAULT NULL COMMENT '手动发货提示/付款即发货内容',
   `delivery_auto` tinyint(1) NOT NULL DEFAULT '0' COMMENT '手动发货商品付款即发货：0否，1是（发货内容取delivery_message）',
   `contact_type` tinyint(1) NOT NULL DEFAULT '0' COMMENT '联系方式：0任意，1手机，2邮箱，3QQ',
-  `password_status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '订单查询密码：0系统随机生成，1买家自定义',
+  `password_status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '游客查单方式：0使用联系方式，1买家自设查询密码',
   `coupon` tinyint(1) NOT NULL DEFAULT '1' COMMENT '允许使用优惠券：0否，1是',
   `draft_status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '卡密预选：0关闭，1买家可选具体卡密（仅自动发货）',
   `draft_premium` decimal(10,2) NOT NULL DEFAULT '0.00' COMMENT '预选加价：元/件，选定卡密后单件加收',
@@ -805,6 +805,7 @@ CREATE TABLE IF NOT EXISTS `zz_shop_order` (
   `status` tinyint(1) NOT NULL DEFAULT '0' COMMENT '状态：0待支付，1已支付，2已发货，3已关闭',
   `secret` longtext COMMENT '发货内容（卡密）',
   `query_password` varchar(32) NOT NULL DEFAULT '' COMMENT '订单查询密码',
+  `query_mode` tinyint(1) NOT NULL DEFAULT '1' COMMENT '游客查单凭证：0联系方式，1查询密码（下单时快照商品开关）',
   `purchase_data` text NULL COMMENT '购买字段及填写值快照 JSON',
   `contact` varchar(64) NOT NULL DEFAULT '' COMMENT '买家联系方式',
   `from` int(11) UNSIGNED NOT NULL DEFAULT '0' COMMENT '推广人会员ID：0无',
@@ -1185,8 +1186,10 @@ UPDATE `zz_system_config` SET `v` = '至尊云店铺 - 极速自动发卡平台'
 -- 19. 内置支付方式（余额=系统保留行，id必须为1）+ 演示分类/商品/卡密（可删）
 -- ----------------------------------------------------------------------
 INSERT INTO `zz_shop_pay` (`id`, `name`, `code`, `type`, `icon`, `config`, `channel`, `cost`, `cost_type`, `min_amount`, `max_amount`, `status`, `sort`, `create_time`, `update_time`) VALUES
-(1, '余额', '#balance', 0, '', '', '', 0.000, 0, 0.00, 0.00, 1, 0, 1790000000, 1790000000)
-ON DUPLICATE KEY UPDATE `name` = VALUES(`name`);
+(1, '余额', '#balance', 0, '', '', '', '0.000', 0, '0.00', '0.00', 1, 0, 1790000000, 1790000000),
+(2, '易支付-支付宝', 'epay_alipay', 1, '', '{\"api_url\":\"http:\\/\\/pay.cn\",\"pid\":\"123456\",\"key\":\"123456\"}', 'alipay', '0.000', 0, '0.00', '0.00', 1, 1, 1790000000, 1796207833),
+(3, '易支付-微信', 'epay_wxpay', 1, '', '{\"api_url\":\"http:\\/\\/pay.cn\",\"pid\":\"123456\",\"key\":\"123456\"}', 'wxpay', '0.000', 0, '0.00', '0.00', 1, 2, 1796997700, 1797257285),
+(4, '易支付-QQ', 'epay_qqpay', 1, '', '{\"api_url\":\"http:\\/\\/pay.cn\",\"pid\":\"123456\",\"key\":\"123456\"}', 'qqpay', '0.000', 0, '0.00', '0.00', 1, 3, 1796997752, 1797257289);
 
 INSERT INTO `zz_shop_category` (`id`, `pid`, `name`, `sort`, `status`, `create_time`, `update_time`) VALUES
 (1, 0, '演示分类', 1, 1, 1790000000, 1790000000)

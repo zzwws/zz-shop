@@ -77,19 +77,23 @@ class Order extends Base
         $this->ok([
             'order' => $this->sanitize($result['order']),
             'pay' => $result['pay'],
-            // 查询密码随下单结果返回一次（仅本人持有，前端记忆后用于游客查单）
+            // 兼容旧客户端下单响应；联系方式模式下该字段为空。
             'query_password' => (string)$result['order']['query_password'],
         ], '下单成功', ['Cache-Control' => 'private, no-store']);
     }
 
     /**
-     * 继续支付：未支付订单重新获取支付地址（游客凭订单号+查询密码；会员凭归属）
-     * 参数：trade_no、password(游客必填)，只接受请求体，避免凭证落入URL与访问日志
+     * 继续支付：未支付订单重新获取支付地址（游客凭订单号或联系方式，会员凭归属）
+     * 参数：identify、password（自设密码的订单必填），只接受请求体，避免凭证落入URL与访问日志
      */
     public function pay()
     {
         $param = $this->credentialBody();
-        $order = $this->findOrder($this->bodyString($param, 'trade_no'), $this->bodyString($param, 'password'));
+        $order = $this->findOrder(
+            $this->queryIdentify($param),
+            $this->bodyString($param, 'password'),
+            $this->bodyString($param, 'trade_no')
+        );
         if (intval($order['status']) !== ShopOrderService::STATUS_UNPAID) {
             $this->fail('订单不是待支付状态');
         }
@@ -102,21 +106,36 @@ class Order extends Base
         if (($pay['type'] ?? '') === 'balance') {
             $order = ShopOrder::where('id', $order['id'])->find()->toArray();
         }
-        $this->ok(['order' => $this->sanitize($order), 'pay' => $pay, 'query_password' => (string)$order['query_password']], 'ok', ['Cache-Control' => 'private, no-store']);
+        $this->ok([
+            'order' => $this->sanitize($order),
+            'pay' => $pay,
+        ], 'ok', ['Cache-Control' => 'private, no-store']);
     }
 
     /**
-     * 订单查询（游客）：订单号 + 查询密码 双凭证，缺一不可
-     * 凭证只取请求体：URL 传参不再生效，避免密码落入浏览器历史与服务器访问日志
+     * 订单查询：订单号或联系方式定位订单，自设查询密码的订单再补填密码。
+     * 只取请求体：URL 传参不再生效，避免联系方式与密码落入浏览器历史与访问日志。
      */
     public function query()
     {
         $param = $this->credentialBody();
-        $order = $this->queryByPasswordGuarded($this->bodyString($param, 'trade_no'), $this->bodyString($param, 'password'));
-        if (!$order) {
-            $this->fail('订单不存在或查询密码错误');
+        $identify = $this->queryIdentify($param);
+        $user = $this->user();
+        // 已登录会员按归属直接查看自己的订单，不要求再填凭证。
+        if ($user && $identify !== '') {
+            $own = ShopOrder::where('trade_no', trim($identify))->where('user_id', $user['id'])->find();
+            if ($own) {
+                $this->ok($this->sanitize($own->toArray()), 'ok', ['Cache-Control' => 'private, no-store']);
+            }
         }
-        $this->ok($this->sanitize($order), 'ok', ['Cache-Control' => 'private, no-store']);
+        $result = $this->queryGuarded($identify, $this->bodyString($param, 'password'));
+        if (!empty($result['need_password'])) {
+            $this->fail('该订单需要查询密码', null, ShopOrderService::QUERY_NEED_PASSWORD);
+        }
+        if (empty($result['order'])) {
+            $this->fail('订单不存在或凭证不正确');
+        }
+        $this->ok($this->sanitize($result['order']), 'ok', ['Cache-Control' => 'private, no-store']);
     }
 
     /** 已发生支付的状态既是导出白名单，也是 CSV 状态文案的唯一来源。 */
@@ -293,22 +312,17 @@ class Order extends Base
         return preg_match('/^(?:[\t\r\n]|[\s\x00-\x1F]*[=+@-])/u', $value) === 1 ? "'" . $value : $value;
     }
 
-    /** 已发货订单的文件卡下载；凭会员归属或订单号与查询密码验证，不向客户端暴露存储路径。 */
+    /** 已发货订单的文件卡下载；凭会员归属或订单号与查单凭证验证，不向客户端暴露存储路径。 */
     public function file()
     {
         if (!request()->isPost()) {
             $this->fail('请求方式错误');
         }
-        // 查询密码只取请求体：兼容旧客户端的表单提交，但不接受URL传参
+        // 查单凭证只取请求体：兼容旧客户端的表单提交，但不接受URL传参
         $param = $this->credentialBody();
         $password = $this->bodyString($param, 'password');
-        // 查单页即便已有会员登录态，也允许凭订单号和密码下载对应游客订单。
-        if ($password !== '') {
-            $order = $this->queryByPasswordGuarded($this->bodyString($param, 'trade_no'), $password);
-            if (!$order) $this->fail('订单不存在或查询密码错误');
-        } else {
-            $order = $this->findOrder($this->bodyString($param, 'trade_no'), '');
-        }
+        // 查单页即便已有会员登录态，也允许凭订单号和查单凭证下载对应游客订单。
+        $order = $this->findOrder($this->queryIdentify($param), $password, $this->bodyString($param, 'trade_no'));
         if (intval($order['status']) !== ShopOrderService::STATUS_DELIVERED) {
             $this->fail('文件不可下载');
         }
@@ -342,41 +356,63 @@ class Order extends Base
     }
 
     /**
-     * 订单归属校验（会员=自己的订单；游客=订单号+查询密码）
-     * @param string $tradeNo 订单号
-     * @param string $password 查询密码（会员可空）
-     * @return array 订单行（校验失败直接中断响应）
+     * 查单输入（订单号或联系方式）：新客户端提交 identify；
+     * 已发布页面缓存仍提交 trade_no / contact，按同一输入框兼容读取。
+     * @param array $param 请求体
+     * @return string
      */
-    protected function findOrder(string $tradeNo, string $password = ''): array
+    protected function queryIdentify(array $param): string
     {
-        $user = $this->user();
-        if ($user) {
-            $order = ShopOrder::where('trade_no', trim($tradeNo))->where('user_id', $user['id'])->find();
-            if ($order) {
-                return $order->toArray();
+        foreach (['identify', 'trade_no', 'contact'] as $key) {
+            $value = $this->bodyString($param, $key);
+            if ($value !== '') {
+                return $value;
             }
-            $this->fail('订单不存在');
         }
-        $order = $this->queryByPasswordGuarded($tradeNo, $password);
-        if (!$order) {
-            $this->fail('订单不存在或查询密码错误');
-        }
-        return $order;
+        return '';
     }
 
     /**
-     * 凭密码取订单的统一入口：把限流组件异常转成统一的不可用提示
-     * （fail-closed：限流不可用时凭据端点不放行，且不回显底层错误细节）
-     * @param string $tradeNo 订单号
-     * @param string $password 查询密码
-     * @return array 订单行，查无此单/密码错/超限返回空数组
+     * 订单归属校验（会员=自己的订单；游客=订单号或联系方式，自设密码的订单再校验密码）
+     * @param string $identify 订单号或下单时填写的联系方式
+     * @param string $password 查询密码（自设密码的订单必填）
+     * @param string $tradeNo 联系方式输入下要操作的具体订单号（续付/下载绑定结果卡片）
+     * @return array 订单行（校验失败直接中断响应）
      */
-    protected function queryByPasswordGuarded(string $tradeNo, string $password): array
+    protected function findOrder(string $identify, string $password = '', string $tradeNo = ''): array
+    {
+        $input = is_string($identify) ? trim($identify) : '';
+        $user = $this->user();
+        if ($user && $input !== '') {
+            $order = ShopOrder::where('trade_no', $input)->where('user_id', $user['id'])->find();
+            if ($order) {
+                return $order->toArray();
+            }
+        }
+        $result = $this->queryGuarded($input, $password, $tradeNo);
+        if (!empty($result['need_password'])) {
+            $this->fail('请输入该订单的查询密码', null, ShopOrderService::QUERY_NEED_PASSWORD);
+        }
+        if (empty($result['order'])) {
+            $this->fail('订单不存在或凭证不正确');
+        }
+        return $result['order'];
+    }
+
+    /**
+     * 查单统一入口：把限流组件异常转成统一的不可用提示
+     * （fail-closed：限流不可用时凭据端点不放行，且不回显底层错误细节）
+     * @param string $identify 订单号或联系方式
+     * @param string $password 查询密码
+     * @param string $tradeNo 联系方式输入下要操作的具体订单号
+     * @return array 空数组或 ['need_password'=>true] 或 ['order'=>订单行]
+     */
+    protected function queryGuarded(string $identify, string $password, string $tradeNo = ''): array
     {
         try {
-            return ShopOrderService::queryByPassword($tradeNo, $password);
+            return ShopOrderService::queryGuest($identify, $password, $tradeNo);
         } catch (\Throwable $e) {
-            // 只记录异常类型，订单号与密码不落日志。
+            // 只记录异常类型，订单号与凭证不落日志。
             trace('游客查单失败：' . get_class($e), 'error');
             $this->fail('查询暂时不可用，请稍后再试', null, -1, 503);
         }
@@ -426,6 +462,8 @@ class Order extends Base
             'pay_cost' => floatval($row['pay_cost']),
             'pay_amount' => floatval($row['pay_amount']),
             'status' => intval($row['status']),
+            // 查单方式只随包含订单快照的响应返回，不额外查询会员订单列表。
+            ...(!isset($row['query_mode']) ? [] : ['query_mode' => (int)$row['query_mode']]),
             'secret' => intval($row['status']) === ShopOrderService::STATUS_DELIVERED ? (string)$row['secret'] : '',
             'contact' => $row['contact'],
             // 时间字段透传模型格式化值（本项目模型时间戳读取即字符串）
