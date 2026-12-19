@@ -601,6 +601,11 @@ class Commodity extends CommonController
         if ($categoryId <= 0) {
             $this->fail('请选择商品分类');
         }
+        // 封面是前台商品卡片的展示主体，必须上传；路径净化防注入img属性
+        $cover = zz_safe_file_path($param['cover'] ?? '');
+        if ($cover === '') {
+            $this->fail('请上传商品封面');
+        }
         $deliveryWay = intval($param['delivery_way'] ?? 0);
         // 手动发货商品"付款即发货"必须填写发货内容（发货动作的发货文案来源）
         $deliveryMessage = trim((string)($param['delivery_message'] ?? ''));
@@ -639,7 +644,7 @@ class Commodity extends CommonController
             'name' => $name,
             // 富文本入库前按白名单清洗：商品描述在前台按 HTML 渲染，清洗必须放在写入侧
             'description' => HtmlSanitizer::clean((string)($param['description'] ?? '')),
-            'cover' => (string)($param['cover'] ?? ''),
+            'cover' => $cover,
             'tags' => $this->parseTags((string)($param['tags_text'] ?? '')),
             'factory_price' => sprintf('%.2f', floatval($param['factory_price'] ?? 0)),
             'price' => sprintf('%.2f', floatval($param['price'] ?? 0)),

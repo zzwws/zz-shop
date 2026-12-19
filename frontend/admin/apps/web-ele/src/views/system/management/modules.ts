@@ -265,7 +265,7 @@ export function createModuleConfigs(): Record<string, ModuleConfig> {
         const items: SchemaItem[] = [
           {
             component: UploadFieldComp,
-            componentProps: { tip: $t('system.recommendedSize64x64LeaveBlankToUseThe') },
+            componentProps: { folder: 'avatar', tip: $t('system.recommendedSize64x64LeaveBlankToUseThe') },
             fieldName: 'head_img',
             label: $t('system.avatar'),
           },

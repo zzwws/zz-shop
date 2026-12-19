@@ -161,6 +161,7 @@ class Upload extends CommonController
     /**
      * 文件上传（登录即可用：头像/LOGO等表单通用，与旧后台index/upload白名单口径一致）。
      * 品牌图片使用常规随机路径，避免覆盖已使用文件及跨存储路径不一致。
+     * 业务文件按 type 分目录存放：commodity商品封面 / pay支付图标 / avatar头像，其余走 common。
      */
     public function upload()
     {
@@ -171,7 +172,8 @@ class Upload extends CommonController
             && \app\common\service\RoleService::auth('system.config/edit') !== true) {
             $this->fail('没有权限修改站点配置文件');
         }
-        $result = UploadService::upload('common');
+        $folder = in_array($type, ['commodity', 'pay', 'avatar'], true) ? $type : 'common';
+        $result = UploadService::upload($folder);
         // UploadService成功code=1/失败code=0，与vben"0为成功"约定相反，转换后输出
         if (!empty($result['code']) && $result['code'] == 1) {
             $this->ok($result['data'] ?? [], $result['msg'] ?? '上传成功');

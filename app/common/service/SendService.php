@@ -47,6 +47,8 @@ class SendService
 
 
         $mail->Subject = $title; // 邮件标题
+        // 正文按HTML发送：发货通知等模板含<p>/<pre>标签，缺省text/plain会把标签原样展示给收件人
+        $mail->isHTML(true);
         $mail->Body = $content; // 邮件正文
         //$mail->AltBody = "This is the plain text纯文本";// 这个是设置纯文本方式显示的正文内容，如果不支持Html方式，就会用到这个，基本无用
 

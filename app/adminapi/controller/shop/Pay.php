@@ -30,6 +30,8 @@ class Pay extends CommonController
             $row['type_text'] = intval($row['type']) === 0 ? '余额' : '易支付协议';
             $row['channel_text'] = ['alipay' => '支付宝', 'wxpay' => '微信支付', 'qqpay' => 'QQ钱包'][$row['channel']] ?? $row['channel'];
             $row['cost_text'] = intval($row['cost_type']) === 1 ? $row['cost'] . '%' : '¥' . $row['cost'];
+            // 列表直接展示图标缩略图，路径转可访问地址
+            $row['icon_url'] = $row['icon'] ? zz_file_url($row['icon']) : '';
         }
         unset($row);
         $this->ok(ApiResponse::page($data['data'], intval($data['count'])));
@@ -40,6 +42,8 @@ class Pay extends CommonController
     {
         $data = $this->buildData(input('post.'));
         if (!$this->model->save($data)) $this->fail('添加失败');
+        // 图标标记为已使用，避免被定时任务当未使用文件清理。
+        \app\common\service\UploadService::markUsed($data['icon']);
         add_log('添加支付方式：' . $data['name']);
         $this->ok('', '添加成功');
     }
@@ -57,10 +61,15 @@ class Pay extends CommonController
         }
         $param = input('post.');
         if (empty($param['config_key'])) $param['config_key'] = $config['key'] ?? '';
+        // 余额支付同样要求图标：未上传时保留原值并按必选拦截，保证前台支付选项始终有图标可用
+        $icon = zz_safe_file_path($param['icon'] ?? '');
+        if ($icon === '' && (string)$row['icon'] === '') $this->fail('请上传支付图标');
         $data = intval($row['type']) === 0
-            ? ['name' => $row['name'], 'sort' => intval($param['sort'] ?? $row['sort']), 'status' => intval($param['status'] ?? $row['status'])]
+            ? ['name' => $row['name'], 'icon' => $icon !== '' ? $icon : $row['icon'], 'sort' => intval($param['sort'] ?? $row['sort']), 'status' => intval($param['status'] ?? $row['status'])]
             : $this->buildData($param, intval($row['id']));
         if ($row->save($data) === false) $this->fail('修改失败');
+        // 新上传的图标同样要标记已使用（与商品封面同一规则）。
+        if (!empty($data['icon'])) \app\common\service\UploadService::markUsed($data['icon']);
         add_log('编辑支付方式：' . $row['name']);
         $this->ok('', '修改成功');
     }
@@ -100,6 +109,9 @@ class Pay extends CommonController
         $name = trim((string)($param['name'] ?? ''));
         if ($name === '' || mb_strlen($name) > 32) $this->fail('请填写支付名称（32字以内）');
         $type = intval($param['type'] ?? 1);
+        // 图标随支付方式一并展示给买家（前台支付选项的标识），必须上传；路径净化防注入img属性
+        $icon = zz_safe_file_path($param['icon'] ?? '');
+        if ($icon === '') $this->fail('请上传支付图标');
         $config = [];
         $channel = 'alipay';
         $code = '';
@@ -114,7 +126,7 @@ class Pay extends CommonController
             if (!preg_match('#^https?://#i', $config['api_url'])) $this->fail('网关地址须以 http(s):// 开头');
             $channel = in_array($param['channel'] ?? '', ['alipay', 'wxpay', 'qqpay']) ? $param['channel'] : 'alipay';
         }
-        return ['name' => $name, 'code' => $code, 'type' => $type, 'channel' => $channel,
+        return ['name' => $name, 'code' => $code, 'type' => $type, 'channel' => $channel, 'icon' => $icon,
             'config' => json_encode($config, JSON_UNESCAPED_UNICODE), 'cost' => sprintf('%.3f', floatval($param['cost'] ?? 0)),
             'cost_type' => intval($param['cost_type'] ?? 0), 'min_amount' => sprintf('%.2f', floatval($param['min_amount'] ?? 0)),
             'max_amount' => sprintf('%.2f', floatval($param['max_amount'] ?? 0)), 'sort' => intval($param['sort'] ?? 0), 'status' => intval($param['status'] ?? 1)];

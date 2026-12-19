@@ -713,6 +713,18 @@ body[data-mode='dark'] .pay-item {
 body[data-mode='dark'] .pay-icon {
     background: rgba(255, 255, 255, 0.08);
 }
+/* 支付方式图标：与文字标识同尺寸的小方图，随支付选项整体缩放 */
+.pay-icon-img {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    object-fit: cover;
+    flex: none;
+    background: rgba(31, 45, 70, 0.07);
+}
+body[data-mode='dark'] .pay-icon-img {
+    background: rgba(255, 255, 255, 0.08);
+}
 .item-actions {
     display: flex;
     align-items: center;

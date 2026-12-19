@@ -24,6 +24,11 @@ class ShopPayService
     {
         $rows = ShopPay::field('id,name,code,type,icon,channel,cost,cost_type,sort,status')
             ->where('status', 1)->order('sort', 'asc')->order('id', 'asc')->select()->toArray();
+        // 图标转可访问地址：前台支付选项用图标替代文字标识，余额支付无图标时前台回退文字
+        foreach ($rows as &$row) {
+            $row['icon_url'] = $row['icon'] ? zz_file_url($row['icon']) : '';
+        }
+        unset($row);
         if ($scene === 'recharge') {
             // 充值不允许用余额支付：余额支付通道充值余额是死循环
             $rows = array_values(array_filter($rows, function ($row) {

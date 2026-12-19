@@ -4,7 +4,7 @@ import { Page } from '@vben/common-ui';
 import { useAccessStore } from '@vben/stores';
 import { useClipboard } from '@vueuse/core';
 import {
-  ElAlert, ElButton, ElDatePicker, ElDialog, ElForm, ElFormItem, ElInput, ElInputNumber,
+  ElAlert, ElButton, ElDatePicker, ElDialog, ElForm, ElFormItem, ElImage, ElInput, ElInputNumber,
   ElLoading, ElMessage, ElMessageBox, ElOption, ElPagination, ElRadioButton, ElRadioGroup,
   ElSelect, ElSwitch, ElTable, ElTableColumn, ElTag,
 } from 'element-plus';
@@ -226,6 +226,11 @@ const descriptionEditor = ref<InstanceType<typeof RichTextEditor> | null>(null);
 
 /** 服务端校验发货方式、秒杀时间和规格约束。 */
 async function save() {
+  // 封面必选（服务端同样校验），先在本端提示避免整表提交后才报错
+  if (!form.cover) {
+    ElMessage.warning('请上传商品封面');
+    return;
+  }
   saving.value = true;
   try {
     const { purchase_fields_enabled, purchase_fields, ...data } = form;
@@ -344,6 +349,19 @@ onMounted(async () => {
     <el-table v-loading="loading" :data="rows" row-key="id" @selection-change="selected = $event">
       <el-table-column v-if="can('edit') || can('status')" type="selection" width="45" />
       <el-table-column prop="id" label="ID" width="70" />
+      <el-table-column label="封面" width="72">
+        <template #default="{ row }">
+          <el-image
+            v-if="row.cover_url"
+            :preview-src-list="[row.cover_url]"
+            :src="row.cover_url"
+            class="h-10 w-10 rounded-sm"
+            fit="cover"
+            preview-teleported
+          />
+          <span v-else class="text-xs text-muted-foreground">无</span>
+        </template>
+      </el-table-column>
       <el-table-column label="商品" min-width="190">
         <template #default="{ row }">
           {{ row.name }}
@@ -402,7 +420,7 @@ onMounted(async () => {
     </template>
   </el-dialog>
   <el-dialog v-model="dialog" :title="editing ? '编辑商品' : '新增商品'" width="min(800px, 95vw)" append-to-body><el-form label-width="130px" class="max-h-[65vh] overflow-auto">
-    <el-form-item label="商品分类" required><el-select v-model="form.category_id" filterable placeholder="选择分类"><el-option v-for="category in categories" :key="category.id" :label="category.name" :value="Number(category.id)" /></el-select></el-form-item><el-form-item label="名称" required><el-input v-model="form.name" maxlength="120" /></el-form-item><el-form-item label="商品描述"><RichTextEditor ref="descriptionEditor" v-model="form.description" /></el-form-item><el-form-item label="商品封面"><UploadField v-model="form.cover" /></el-form-item><el-form-item label="标签"><el-input v-model="form.tags_text" type="textarea" placeholder="每行文字|#颜色" /></el-form-item>
+    <el-form-item label="商品封面" required><UploadField v-model="form.cover" folder="commodity" /></el-form-item><el-form-item label="商品分类" required><el-select v-model="form.category_id" filterable placeholder="选择分类"><el-option v-for="category in categories" :key="category.id" :label="category.name" :value="Number(category.id)" /></el-select></el-form-item><el-form-item label="名称" required><el-input v-model="form.name" maxlength="120" /></el-form-item><el-form-item label="商品描述"><RichTextEditor ref="descriptionEditor" v-model="form.description" /></el-form-item><el-form-item label="标签"><el-input v-model="form.tags_text" type="textarea" placeholder="每行文字|#颜色" /></el-form-item>
     <el-form-item v-for="field in [{ key: 'factory_price', label: '成本价' }, { key: 'price', label: '售价' }, { key: 'user_price', label: '会员价' }, { key: 'draft_premium', label: '预选加价' }, { key: 'seckill_price', label: '秒杀价' }]" :key="field.key" :label="field.label"><el-input v-model="form[field.key]" /></el-form-item>
     <el-form-item label="等级价格"><el-input v-model="form.level_price_text" type="textarea" placeholder="每行 等级ID:价格" /></el-form-item><el-form-item label="批发价格"><el-input v-model="form.wholesale_text" type="textarea" placeholder="每行 数量:价格" /></el-form-item>
     <el-form-item label="发货方式"><el-select v-model="form.delivery_way" :disabled="!!form.has_sku"><el-option label="自动发货" :value="0" /><el-option label="手动发货" :value="1" /></el-select></el-form-item><el-form-item label="发卡顺序"><el-select v-model="form.delivery_auto_mode"><el-option label="旧卡先发" :value="0" /><el-option label="随机发卡" :value="1" /><el-option label="新卡先发" :value="2" /></el-select></el-form-item><el-form-item label="发货内容"><el-input v-model="form.delivery_message" type="textarea" /></el-form-item>

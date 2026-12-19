@@ -703,6 +703,15 @@ select.input {
     border-radius: var(--radius);
     background: #f0f3f5;
 }
+/* 支付方式图标：与文字标识同尺寸的小方图，随支付选项整体缩放 */
+.pay-icon-img {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius);
+    object-fit: cover;
+    flex: none;
+    background: #f0f3f5;
+}
 .item-actions {
     display: flex;
     align-items: center;

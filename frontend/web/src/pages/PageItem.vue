@@ -137,11 +137,12 @@
                                 :key="p.id"
                                 class="pay-item"
                                 :class="{ active: payId === p.id }"
-                                ><input type="radio" :value="p.id" v-model="payId" /><span
-                                    class="pay-icon"
-                                    :class="'pay-' + p.type"
-                                    >{{ p.type === 0 ? '钱包' : '支付' }}</span
-                                ><span>{{ p.name }}</span></label
+                                ><input type="radio" :value="p.id" v-model="payId" /><img
+                                    v-if="p.icon_url"
+                                    class="pay-icon-img"
+                                    :src="p.icon_url"
+                                    :alt="p.name"
+                                /><span>{{ p.name }}</span></label
                             >
                         </div>
                     </div>

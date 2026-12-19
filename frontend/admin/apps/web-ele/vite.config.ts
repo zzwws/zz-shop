@@ -80,6 +80,12 @@ export default defineConfig(async ({ command }) => {
             changeOrigin: true,
             target: 'http://shop.cn',
           },
+          // 上传文件（storage/ 开头的商品封面、支付图标、头像等）存主站 public/storage，
+          // 开发服务器没有这些文件，必须代理到 PHP 服务，否则表单预览与列表缩略图 404
+          '/storage': {
+            changeOrigin: true,
+            target: 'http://shop.cn',
+          },
         },
       },
     },

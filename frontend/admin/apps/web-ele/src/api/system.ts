@@ -142,7 +142,7 @@ export function saveSystemConfig(data: Record<string, string>): Promise<void> {
  * 上传文件（POST /system/upload/upload，multipart 字段名 file）
  * 成功 data 为 {url: 通用相对路径(提交表单存这个), full_url: 可直接显示的完整地址}
  * @param file 文件对象
- * @param type 品牌图片场景标识（仅 logo_image/favicon 使用，可不传）
+ * @param type 业务分目录标识：commodity商品封面 / pay支付图标 / avatar头像 / logo_image、favicon品牌图，可不传走 common
  */
 export function uploadSystemFile(file: File, type?: string) {
   // 复用上传器覆盖默认 JSON 请求头，由浏览器生成 multipart boundary。

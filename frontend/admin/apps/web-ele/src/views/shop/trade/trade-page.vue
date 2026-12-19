@@ -5,11 +5,12 @@ import { Page } from '@vben/common-ui';
 import { useAccessStore } from '@vben/stores';
 import {
   ElAlert, ElButton, ElDatePicker, ElDescriptions, ElDescriptionsItem, ElDialog,
-  ElForm, ElFormItem, ElInput, ElInputNumber, ElMessage, ElMessageBox, ElOption,
+  ElForm, ElFormItem, ElImage, ElInput, ElInputNumber, ElMessage, ElMessageBox, ElOption,
   ElPagination, ElSelect, ElSwitch, ElTable, ElTableColumn, ElTag,
 } from 'element-plus';
 import { exportTrade, fetchPayDetail, fetchTradeList, submitTradeAction, type TradeResource } from '#/api/shop-trade';
 import { hasNode } from '#/views/system/management/modules';
+import UploadField from '#/views/system/management/upload-field.vue';
 
 const props = defineProps<{ resource: TradeResource }>();
 // 订单发货时会同时出现三个窄链接按钮；账单没有行操作，不分配宽度。
@@ -141,12 +142,17 @@ async function audit(row: any, action: 'approve' | 'reject') {
 /** 编辑只回显网关和商户号，密钥留空表示沿用原值。 */
 async function editPay(row?: any) {
   Object.keys(payForm).forEach((key) => delete payForm[key]);
-  Object.assign(payForm, { type: 1, channel: 'alipay', cost: 0, cost_type: 0, min_amount: 0, max_amount: 0, sort: 0, status: 1, config_key: '' });
+  Object.assign(payForm, { type: 1, channel: 'alipay', icon: '', cost: 0, cost_type: 0, min_amount: 0, max_amount: 0, sort: 0, status: 1, config_key: '' });
   if (row) { const result = await fetchPayDetail(row.id); Object.assign(payForm, result.row, { config_api_url: result.config.api_url, config_pid: result.config.pid, has_key: result.config.has_key, config_key: '' }); for (const key of ['type', 'cost', 'cost_type', 'min_amount', 'max_amount', 'sort', 'status']) payForm[key] = Number(payForm[key]); }
   payVisible.value = true;
 }
 /** 密钥仅在当前表单中短暂持有，提交后立即清空。 */
 async function savePay() {
+  // 图标对所有支付方式必选（服务端同样校验），先在本端提示避免整表提交后才报错
+  if (!payForm.icon) {
+    ElMessage.warning('请上传支付图标');
+    return;
+  }
   busy.value = true;
   try { const { has_key, ...data } = payForm; await submitTradeAction('pay', data.id ? 'edit' : 'add', data); payVisible.value = false; ElMessage.success('保存成功'); await query(); } finally { payForm.config_key = ''; busy.value = false; }
 }
@@ -190,6 +196,19 @@ onMounted(() => supportsTaskStatus ? applyRouteStatus() : query());
       <div class="mb-3"><el-button v-if="(resource === 'order' || resource === 'bill') && can('export')" @click="download">导出已筛选 CSV</el-button><el-button v-if="resource === 'pay' && can('add')" type="primary" @click="editPay()">新增支付方式</el-button></div>
       <el-table v-loading="loading" :data="rows" border>
         <el-table-column prop="id" label="ID" width="75" />
+        <el-table-column v-if="resource === 'pay'" label="图标" width="70">
+          <template #default="{ row }">
+            <el-image
+              v-if="row.icon_url"
+              :preview-src-list="[row.icon_url]"
+              :src="row.icon_url"
+              class="h-8 w-8 rounded-sm"
+              fit="cover"
+              preview-teleported
+            />
+            <span v-else class="text-xs text-muted-foreground">无</span>
+          </template>
+        </el-table-column>
         <el-table-column v-for="field in fields[resource]" :key="field[0]" :prop="field[0]" :label="field[1]" :min-width="['trade_no', 'create_time_text', 'pay_time_text', 'commodity_name', 'contact'].includes(field[0]) ? 180 : field[0] === 'log' ? 220 : 120" :show-overflow-tooltip="!['trade_no', 'commodity_name', 'contact', 'create_time_text', 'pay_time_text', 'log', 'username', 'relation_id', 'relation_trade_no'].includes(field[0])">
           <template #default="{ row }">
             <span v-if="resource === 'bill' && field[0] === 'relation_id'">{{ row.relation_id || '-' }} <el-button v-if="hasRelatedOrder(row) && hasNode('shop.order/detail')" link type="primary" @click="showDetail(Number(row.relation_id))">查看</el-button></span>
@@ -230,6 +249,7 @@ onMounted(() => supportsTaskStatus ? applyRouteStatus() : query());
     </el-dialog>
     <el-dialog v-model="payVisible" :title="payForm.id ? '编辑支付方式' : '新增支付方式'" width="600px" destroy-on-close @closed="payForm.config_key = ''">
       <el-form label-width="120px">
+        <el-form-item label="图标" required><UploadField v-model="payForm.icon" folder="pay" /></el-form-item>
         <template v-if="Number(payForm.type) !== 0"><el-form-item label="名称"><el-input v-model="payForm.name" maxlength="32" /></el-form-item><el-form-item label="支付代码"><el-input v-model="payForm.code" placeholder="2-32位小写字母、数字或下划线" /></el-form-item><el-form-item label="渠道"><el-select v-model="payForm.channel"><el-option label="支付宝" value="alipay" /><el-option label="微信支付" value="wxpay" /><el-option label="QQ钱包" value="qqpay" /></el-select></el-form-item><el-form-item label="网关地址"><el-input v-model="payForm.config_api_url" placeholder="https://" /></el-form-item><el-form-item label="商户ID"><el-input v-model="payForm.config_pid" /></el-form-item><el-form-item label="商户密钥"><el-input v-model="payForm.config_key" type="password" autocomplete="new-password" :placeholder="payForm.has_key ? '已设置，留空沿用原密钥' : '请输入密钥'" /></el-form-item><el-form-item label="手续费"><el-input-number v-model="payForm.cost" :min="0" :precision="3" /><el-select v-model="payForm.cost_type" style="width:100px"><el-option label="固定金额" :value="0" /><el-option label="百分比" :value="1" /></el-select></el-form-item><el-form-item label="最低金额"><el-input-number v-model="payForm.min_amount" :min="0" :precision="2" /></el-form-item><el-form-item label="最高金额"><el-input-number v-model="payForm.max_amount" :min="0" :precision="2" /><span>0 表示不限</span></el-form-item></template>
         <el-form-item label="排序"><el-input-number v-model="payForm.sort" /></el-form-item><el-form-item label="状态"><el-switch v-model="payForm.status" :active-value="1" :inactive-value="0" /></el-form-item>
       </el-form><template #footer><el-button @click="payVisible = false">取消</el-button><el-button type="primary" :loading="busy" @click="savePay">保存</el-button></template>

@@ -27,6 +27,8 @@ interface Props {
   accept?: string;
   /** 品牌图片标识（仅 logo_image/favicon 需要） */
   type?: string;
+  /** 业务上传目录：commodity商品封面 / pay支付图标 / avatar头像，空走 common */
+  folder?: string;
   /** 字段提示说明 */
   tip?: string;
 }
@@ -38,6 +40,7 @@ const props = withDefaults(defineProps<Props>(), {
   modelValue: undefined,
   tip: '',
   type: '',
+  folder: '',
 });
 
 const emit = defineEmits<{
@@ -46,12 +49,17 @@ const emit = defineEmits<{
 
 const uploading = ref(false);
 const previewUrl = ref('');
+const selectedPreview = ref<{ path: string; url: string }>();
 
-/** 值变化（含回显）时解析预览地址：完整地址/站点绝对路径直接用，相对路径经 prefix 拼接 */
+/** 新上传或素材库选图优先用服务端地址；回显走路径解析，忽略已过时的异步结果。 */
 watch(
   () => props.modelValue,
-  async (path) => {
-    previewUrl.value = await toFileUrl(path ?? '');
+  async (path, _previous, onCleanup) => {
+    let stale = false;
+    onCleanup(() => { stale = true; });
+    const selected = selectedPreview.value;
+    const url = selected && path === selected.path ? selected.url : await toFileUrl(path ?? '');
+    if (!stale) previewUrl.value = url;
   },
   { immediate: true },
 );
@@ -82,7 +90,12 @@ async function handleFileChange(event: Event) {
   }
   uploading.value = true;
   try {
-    const result = await uploadSystemFile(file, props.type || undefined);
+    // folder 优先于品牌 type：业务字段分目录存放，品牌图仍走原标识
+    const result = await uploadSystemFile(file, props.folder || props.type || undefined);
+    // 保留本次上传所在存储的访问地址，不用当前全局配置重新猜测。
+    selectedPreview.value = result?.url && result.full_url
+      ? { path: result.url, url: result.full_url }
+      : undefined;
     emit('update:modelValue', result?.url ?? '');
     ElMessage.success($t('system.uploadedSuccessfully'));
   } catch {
@@ -126,6 +139,12 @@ async function loadMaterial() {
 
 /** 选择素材：表单值取记录的通用相对路径 */
 function pickMaterial(item: any) {
+  selectedPreview.value = item.url && item.showUrl
+    ? { path: item.url, url: item.showUrl }
+    : undefined;
+  if (item.url === props.modelValue && selectedPreview.value) {
+    previewUrl.value = selectedPreview.value.url;
+  }
   emit('update:modelValue', item.url ?? '');
   materialVisible.value = false;
 }
