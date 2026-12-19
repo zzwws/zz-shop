@@ -20,7 +20,7 @@ if (!is_file($installPath . 'install.lock')) {
         http_response_code(503);
         exit('安装文件缺失，无法启动安装向导');
     }
-    // 未安装：交给安装器接管，入口保护（安装锁、安装凭证）在 install/index.php 内统一执行
+    // 未安装：交给安装器接管（安装锁检查在 install/index.php 内统一执行）
     require_once $installPath . 'index.php';
     exit();
 }

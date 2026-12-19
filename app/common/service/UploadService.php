@@ -2,12 +2,13 @@
 
 namespace app\common\service;
 
-use think\facade\Filesystem;
+use app\common\support\FileMime;
+use app\common\support\LocalStorage;
 
 class UploadService
 {
     /**
-     * 上传文件（基于think\file\UploadedFile与think-filesystem，不使用$_FILES）
+     * 上传文件（基于think\file\UploadedFile与原生文件落盘，不使用$_FILES）
      * 数据统一存通用相对路径（storage/开头，不含各云保存路径前缀），更换域名/切换存储无需改动已存数据
      * TODO 云端删除失败时需保留上传记录并重试，避免对象与记录不一致。
      * @param string $folder 文件目录，默认为common
@@ -64,7 +65,8 @@ class UploadService
 
         // 文件信息在临时文件可用时提前采集（写入或移动后临时文件即失效）
         $fileExt = '.' . $file->getOriginalExtension();
-        $mime = $file->getMime();
+        // MIME 走原生判定：框架的 getMime() 依赖 fileinfo 扩展，未安装时直接致命错误
+        $mime = FileMime::detect($file->getPathname(), $fileExt);
         $fileInfo = [
             'name' => $file->getOriginalName(),
             'mime' => $mime,
@@ -100,24 +102,23 @@ class UploadService
             return $arr;
         }
 
-        // 云端物理key（保存路径前缀+通用相对路径，与历史云端文件结构一致）、本地磁盘路径（剥离/storage前缀）
+        // 云端物理key（保存路径前缀+通用相对路径，与历史云端文件结构一致）、本地物理路径
         $ossKey = $save_path ? $save_path . '/' . $savename : $savename;
-        $diskPath = ltrim(str_replace(config('filesystem.disks.public.url'), '', '/' . $savename), '/');
+        // 本地绝对路径：通用相对路径本身即以 storage/ 开头（public 磁盘根），与访问 URL 一一对应
+        $localPath = $root . '/' . $savename;
 
         if ($upload_type == 0) {
-            // 本地存储：使用think-filesystem的public磁盘写入
-            $disk = Filesystem::disk('public');
-            if (!$filename && $disk->has($diskPath)) {
+            // 本地存储：原生落盘到 public 目录（不再经过 think-filesystem，避免强制 fileinfo 依赖）
+            if (!$filename && is_file($localPath)) {
                 $arr['msg'] = '文件已存在，请重新上传';
                 return $arr;
             }
-            // putFileAs接收think\File（UploadedFile为其子类），按自控目录与文件名流式写入
-            $res = $disk->putFileAs(dirname($diskPath), $file, basename($diskPath));
-            if (!$res) {
+            // 指定文件名（LOGO/图标等固定路径）时允许覆盖，随机命名时不允许
+            if (!LocalStorage::put($file, $localPath, $filename !== '')) {
                 $arr['msg'] = '上传失败';
                 return $arr;
             }
-            if ($compress && stripos($mime, 'image') !== false) {
+            if ($compress && FileMime::isImage($mime)) {
                 resize_image($root . '/' . $savename);
             }
 
@@ -143,7 +144,7 @@ class UploadService
             $arr['msg'] = '上传失败';
             return $arr;
         }
-        if ($compress && stripos($mime, 'image') !== false) {
+        if ($compress && FileMime::isImage($mime)) {
             resize_image($root . '/' . $ossKey);
         }
 
@@ -178,7 +179,9 @@ class UploadService
     protected static function buildImageInfo($file)
     {
         $size = $file->getSize() >= 1048576 ? round($file->getSize() / 1048576, 2) . 'MB' : round($file->getSize() / 1024, 1) . 'KB';
-        if (stripos($file->getMime(), 'image') !== false && ($img = @getimagesize($file->getPathname()))) {
+        // 以 getimagesize 的文件头识别为准，不调用依赖 fileinfo 的 getMime()
+        $img = @getimagesize($file->getPathname());
+        if (is_array($img) && !empty($img[0])) {
             return $img[0] . 'x' . $img[1] . '，' . $size;
         }
         return $size;

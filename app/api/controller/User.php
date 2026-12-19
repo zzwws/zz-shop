@@ -89,10 +89,11 @@ class User extends Base
             $this->fail('请选择不超过2MB的图片');
         }
         // 同时核对扩展名、实际 MIME 和图片头，避免伪造后缀上传可执行文件或 SVG。
+        // MIME 取自 getimagesize 读出的文件头（不依赖 fileinfo 扩展），与扩展名、图片类型三者必须一致。
         $types = ['jpg' => IMAGETYPE_JPEG, 'jpeg' => IMAGETYPE_JPEG, 'png' => IMAGETYPE_PNG, 'gif' => IMAGETYPE_GIF, 'webp' => IMAGETYPE_WEBP];
         $ext = strtolower($file->getOriginalExtension());
         $image = @getimagesize($file->getPathname());
-        if (!isset($types[$ext]) || !$image || $image[2] !== $types[$ext] || $file->getMime() !== image_type_to_mime_type($types[$ext])) {
+        if (!isset($types[$ext]) || !$image || $image[2] !== $types[$ext] || $image['mime'] !== image_type_to_mime_type($types[$ext])) {
             $this->fail('仅支持 JPG、PNG、GIF、WebP 图片');
         }
         $result = UploadService::upload('avatar');

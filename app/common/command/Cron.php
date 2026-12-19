@@ -2,109 +2,90 @@
 
 namespace app\common\command;
 
+use app\common\service\ShopOrderService;
+use app\common\service\UploadService;
 use think\console\Command;
 use think\console\Input;
 use think\console\Output;
 use think\console\input\Argument;
-use think\facade\Queue;
 
+/**
+ * 定时任务入口（同步执行，不依赖队列）
+ *
+ * 约定：由系统计划任务每分钟执行一次 `php think cron`。
+ * - sync：每分钟任务（关闭超时未支付订单）；
+ * - daily：立即清理超期未使用的上传文件；
+ * - all：执行 sync，命令在 0 点这一分钟启动时再执行 daily。
+ *
+ * 任务在本进程内顺序执行，单个任务失败会记录日志，不阻断其他任务，并以非零退出码报告。
+ */
 class Cron extends Command
 {
+    /** 注册定时任务命令和可选的任务类型。 */
     protected function configure()
     {
-        // 指令配置
-        $this->setName('cron')->setDescription('定时任务调度器');
-        // 设置参数
+        $this->setName('cron')->setDescription('定时任务（同步执行，无需队列）');
         $this->addArgument('type', Argument::OPTIONAL, '任务类型(all/daily/sync)', 'all');
     }
 
-    protected function execute(Input $input, Output $output)
+    /** 按任务类型同步执行，合法任务全部成功才返回 0。 */
+    protected function execute(Input $input, Output $output): int
     {
-        $type = $input->getArgument('type') ?: 'all';
-        
-        $output->writeln('[' . date('Y-m-d H:i:s') . '] 定时任务调度器启动...');
-        
-        // 已安装Swoole扩展，使用定时器（不优先使用）
-        if (extension_loaded('swoole')) {
-            $output->writeln('使用Swoole定时器模式');
-            
-            // 每5秒执行的任务
-            \Swoole\Timer::tick(5 * 1000, function () use ($output) {
-
-            });
-
-            // 每10秒执行的任务
-            \Swoole\Timer::tick(10 * 1000, function () use ($output) {
-
-            });
-            
-            // 每60秒执行的任务
-            \Swoole\Timer::tick(60 * 1000, function () use ($output) {
-                $this->pushTask('sync', $output);
-
-                // 每日任务（每天0点执行）
-                if (date('H:i') == '00:00') {
-                    $this->pushTask('daily', $output);
-                }
-            });
-
-            $output->writeln('定时器已设置，保持运行中...');
-            // 保持事件循环
-            \Swoole\Event::wait();
-            
-        } else {
-            // 未安装Swoole扩展，执行单次任务
-            $output->writeln('使用单次执行模式');
-            
-            if ($type === 'all') {
-                $this->executeAllTasks($output);
-            } else {
-                $this->pushTask($type, $output);
-            }
+        $type = strtolower((string)$input->getArgument('type'));
+        if (!in_array($type, ['all', 'sync', 'daily'], true)) {
+            $output->writeln('未知的任务类型，可选 all/daily/sync');
+            return 1;
         }
+
+        // 在关单前确定是否要清理，避免关单耗时超过零点这一分钟而漏跑每日任务。
+        $start = time();
+        $shouldClean = $type === 'daily' || ($type === 'all' && date('H:i', $start) === '00:00');
+        $output->writeln('[' . date('Y-m-d H:i:s', $start) . '] 定时任务启动，类型：' . $type);
+
+        $closed = $type === 'daily' || $this->handleSyncTasks($output);
+        $cleaned = !$shouldClean || $this->handleDailyTasks($output);
+        $success = $closed && $cleaned;
+
+        $output->writeln('[' . date('Y-m-d H:i:s') . '] ' . ($success ? '定时任务完成' : '定时任务执行失败，请检查日志'));
+        return $success ? 0 : 1;
     }
-    
+
     /**
-     * 推送队列任务
+     * 每日任务：清理超过 24 小时仍未投用的上传文件
+     * 只清理 status=0（上传后从未在业务保存中标记使用）的文件。
      */
-    protected function pushTask($type, $output, $delay = 0)
+    protected function handleDailyTasks(Output $output): bool
     {
         try {
-            if($delay == 0){
-                Queue::push('app\job\CronJob@fire', ['type' => $type], 'default');
-                $output->writeln('[' . date('Y-m-d H:i:s') . '] 推送任务: ' . $type . ' - 成功');
-            }else{
-                Queue::later($delay,'app\job\CronJob@fire', ['type' => $type], 'default');
-                $output->writeln('[' . date('Y-m-d H:i:s') . '] 推送任务: ' . $type . ' - 延时：'.$delay.' - 成功');
-            }
-        } catch (\Exception $e) {
-            $output->writeln('[' . date('Y-m-d H:i:s') . '] 推送任务: ' . $type . ' - 失败: ' . $e->getMessage());
+            $count = UploadService::cleanUnused(24);
+        } catch (\Throwable $e) {
+            trace('定时清理未使用上传文件失败: ' . $e->getMessage(), 'error');
+            $output->writeln('清理未使用上传文件失败：' . $e->getMessage());
+            return false;
         }
+
+        $output->writeln('清理未使用上传文件：' . $count . ' 个');
+        return true;
     }
-    
+
     /**
-     * 执行所有任务（按时间规律，每分钟执行一次）
+     * 每分钟任务：关闭超时未支付订单（阈值后台可配，0=不关闭；关单时归还券次并释放占用卡）
+     * 单笔异常已在服务内部记录并跳过，这里只处理整体异常，避免中断其他任务。
      */
-    protected function executeAllTasks($output)
+    protected function handleSyncTasks(Output $output): bool
     {
-        // 每5秒执行的任务
-        for ($i = 0; $i < 60/5; $i++) {
-            // $this->pushTask('task1', $output,$i*5);
+        try {
+            $count = ShopOrderService::closeExpired();
+        } catch (\Throwable $e) {
+            trace('定时关闭超时订单失败: ' . $e->getMessage(), 'error');
+            $output->writeln('关闭超时未支付订单失败：' . $e->getMessage());
+            return false;
         }
-        
-        // 每10秒执行的任务
-        for ($i = 0; $i < 60/10; $i++) {
-            // $this->pushTask('task2', $output,$i*10);
+
+        if ($count > 0) {
+            trace('定时关闭超时未支付订单：' . $count . '单', 'info');
         }
-        
-        // 每60秒执行的任务
-        $this->pushTask('sync', $output);
-        
-        // 每日任务（每天0点执行）
-        if (date('H:i') == '00:00') {
-            $this->pushTask('daily', $output);
-        }
-        
-        $output->writeln('[' . date('Y-m-d H:i:s') . '] 任务调度完成');
+        $output->writeln('关闭超时未支付订单：' . $count . ' 单');
+        return true;
     }
 }

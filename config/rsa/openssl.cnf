@@ -1,6 +1,0 @@
-# 项目内置最小OpenSSL配置：仅在PHP进程缺少OPENSSL_CONF环境变量时由RsaService兜底指向本文件
-# （Windows分发的PHP常未配置该变量，openssl_pkey_new会因找不到配置文件而失败）
-[req]
-distinguished_name = req_distinguished_name
-
-[req_distinguished_name]

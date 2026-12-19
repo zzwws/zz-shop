@@ -9,7 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 安装依赖：`composer install`。生产站点以 `public/` 为 Web 根目录，先处理静态文件和目录首页，未命中的接口请求转发到 ThinkPHP。首次访问启动安装器；手动安装时导入 `install/install.sql`，在根目录 `.env` 的 `[DATABASE]` 配置连接及表前缀。
 - 本地 PHP 服务：`php -S 127.0.0.1:8000 -t public public/router.php`。联调新后台时，如未使用默认后端站点，需将 Vite 的 `/api` 和 `/static` 代理目标指向正在运行的 PHP 服务。
 - PHP 单文件语法检查：`php -l app/api/controller/Order.php`。项目未配置 PHP 单元测试入口；`update_data/` 里的冒烟脚本不是统一测试套件，部分会写库或依赖本机环境，先读脚本，只对隔离测试环境运行。
-- 定时任务：`php think cron`。需要异步队列时，驱动看 `config/queue.php`，工作进程用 `php think queue:work`，开发调试可用 `php think queue:listen`。
+- 定时任务：`php think cron`（同步执行，不依赖队列），由系统计划任务每分钟调用；可选参数 `sync`/`daily`/`all`。
 
 ### 新后台：`frontend/admin/`
 
